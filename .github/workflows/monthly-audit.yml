@@ -1,0 +1,40 @@
+name: Monthly search integrity check
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/monthly-audit.yml', 'audit.py']
+  schedule:
+    - cron: '23 2 1,8 * *'
+permissions:
+  contents: write
+concurrency:
+  group: publish-search
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'visionnomadj/beyond-k-class-search' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check public article text and deployed bundles
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == schedule && -f audit-result.json ]]; then
+            last=$(python -c "import json; print(json.load(open('audit-result.json'))['checked_utc'][:7])")
+            if [[ "$last" == "$(date -u +%Y-%m)" ]]; then
+              echo 'This month has already passed verification.'
+              exit 0
+            fi
+          fi
+          python -m pip install --disable-pip-version-check --only-binary=:all: lxml==5.4.0
+          python audit.py
+          git add -- audit-result.json
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Record verified monthly search integrity check'
+          git push origin HEAD:main
