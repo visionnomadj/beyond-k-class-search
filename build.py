@@ -54,9 +54,17 @@ def extract(body):
     return text
 
 def read_post(p):
-    root = html.fromstring(get(p['url']).decode())
-    require(root.xpath('//link[@rel="canonical"]/@href')==[p['url']],'Canonical mismatch')
-    return extract(root.get_element_by_id('post-body-'+p['id']))
+    problems=[]
+    for suffix in ('?m=0','','?m=1'):
+        try:
+            raw=get(p['url']+suffix)
+            root=html.fromstring(raw.decode())
+            canonical=root.xpath('//link[@rel="canonical"]/@href')
+            require(canonical==[p['url']],f'Canonical mismatch {canonical!r} ({len(raw)} bytes)')
+            return extract(root.get_element_by_id('post-body-'+p['id']))
+        except Exception as error:
+            problems.append(str(error))
+    raise ValueError(f"Could not verify {p['url']}: {problems}")
 
 def prior(h):
     require(re.fullmatch('[a-f0-9]{64}',h),'Invalid shard')
