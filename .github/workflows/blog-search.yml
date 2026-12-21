@@ -65,12 +65,27 @@ jobs:
               except Exception:pass
           else:raise SystemExit("Public deployment not yet visible")
           PY
+          # Wait for overlapping daily measurements to finish before repeating the crawl.
+          python - <<'PY'
+          import json,time,urllib.request
+          url='https://api.github.com/repos/visionnomadj/beyond-k-class-search/actions/workflows/site-checks.yml/runs?branch=main&per_page=1'
+          for _ in range(14):
+              try:
+                  with urllib.request.urlopen(url,timeout=8) as stream:
+                      recent=json.load(stream)['workflow_runs']
+                  if not recent or recent[0]['status']=='completed':break
+              except Exception:
+                  time.sleep(45)
+                  break
+              time.sleep(25)
+          PY
           python site_checks.py
           python - <<'PY'
           import json
           r=json.load(open('result.json'))
           m=json.load(open('next.json'))
           proof=dict(at=r['at'],run=r['run'],source=m['recovery']['run'],fixtures=r.get('recoveryTest',{}),status=r['status'],count=r['count'],issues=r['issues'],widths={w:d.get('covers',0) for w,d in r['devices'].items()})
+          proof.update(seconds=r['seconds'],checks=r['checks'],tested=r.get('targets',[]),links={w:[k for k,v in d['details'].items() if all(v.get(f) for f in ('start','topic','title','body'))] for w,d in r['devices'].items()})
           with open('last-recovery.json','w') as f:json.dump(proof,f)
           PY
           git config user.name 'github-actions[bot]'
