@@ -1,6 +1,6 @@
 """Build immutable search bundles using only published Beyond K Class posts."""
 from concurrent.futures import ThreadPoolExecutor
-import hashlib, gzip, json, os, re, subprocess
+import time, hashlib, gzip, json, os, re, subprocess
 from pathlib import Path
 from lxml import html
 
@@ -12,7 +12,7 @@ def require(check, reason):
         raise ValueError(reason)
 
 def get(url):
-    return subprocess.run(['curl','--proto','=https','-fsS','--compressed','--max-time','20',
+    return subprocess.run(['curl','--proto','=https','--location','--max-redirs','4','--proto-redir','=https','-fsS','--compressed','--max-time','20',
                            '--retry','2','--retry-delay','1',url],check=True,capture_output=True).stdout
 
 def encode(x):
@@ -55,7 +55,8 @@ def extract(body):
 
 def read_post(p):
     problems=[]
-    for suffix in ('?m=0','','?m=1'):
+    for delay,suffix in ((0.45,'?m=0'),(3,''),(10,'?m=1')):
+        time.sleep(delay)
         try:
             raw=get(p['url']+suffix)
             root=html.fromstring(raw.decode())
@@ -82,7 +83,7 @@ def build(posts,old,reader=read_post,load=prior):
             return load(h)
         except Exception:
             return []
-    with ThreadPoolExecutor(4) as pool:
+    with ThreadPoolExecutor(2) as pool:
         for bunch in pool.map(reuse,old.get('parts',[])):
             rows.update({row['id']:row for row in bunch})
         def complete(p):
@@ -138,7 +139,7 @@ def main():
                 return
         except Exception:pass
         heal=True
-    manifest=build(posts,{} if heal or os.getenv('GITHUB_EVENT_NAME')!='schedule' else old)
+    manifest=build(posts,{} if heal else old)
     manifest['recovery']=state
     (OUT/'manifest.json').write_bytes(encode(manifest))
     if heal:
