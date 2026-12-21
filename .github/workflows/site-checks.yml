@@ -1,0 +1,68 @@
+name: Public site checks
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['site_checks.py', '.github/workflows/site-checks.yml']
+  schedule:
+    - cron: '20 22 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: bkc-public-checks
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.repository == 'visionnomadj/beyond-k-class-search' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Prepare browser
+        run: |
+          python -m pip install --only-binary=:all: lxml==5.4.0 playwright==1.56.0 pillow==11.3.0
+          python -m playwright install chromium --only-shell
+      - name: Check public pages
+        run: |
+          python site_checks.py
+      - uses: actions/upload-artifact@v4
+        if: hashFiles('result.json') != ''
+        with:
+          name: daily-report
+          path: result.json
+          retention-days: 1
+  record:
+    needs: check
+    if: needs.check.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: daily-report
+          path: reports
+      - name: Publish public measurements only
+        run: |
+          test -s reports/result.json
+          test "$(wc -c < reports/result.json)" -lt 1600000
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          ref=refs/heads/site-reports
+          parent=()
+          if git ls-remote --exit-code origin "$ref" >/dev/null; then
+            git fetch -q --depth=1 origin "$ref"
+            parent=(-p "$(git rev-parse FETCH_HEAD)")
+          fi
+          blob=$(git hash-object -w reports/result.json)
+          tree=$(printf '100644 blob %s\tresult.json\n' "$blob" | git mktree)
+          tip=$(git commit-tree "$tree" "${parent[@]}" -m "Check public site (run $GITHUB_RUN_ID)")
+          git push origin "$tip:$ref"
+          python -c "import json; r=json.load(open('reports/result.json')); print(r['status'],r['count'],r['seconds']); exit(int(r['status']!='pass'))"
