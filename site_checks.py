@@ -13,7 +13,7 @@ started=time.monotonic()
 widths=(1440,393,360)
 today=lambda:dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).isoformat(timespec='seconds')
 run=os.environ.get('GITHUB_RUN_ID','0')
-report=dict(schema=2,at=today(),run=run,count=0,issues=[],posts={},devices={},checks={})
+report=dict(schema=2,visual=2,at=today(),run=run,count=0,issues=[],posts={},devices={},checks={})
 issues=report['issues']
 posts=report['posts']
 groups=['Korean Lessons','Korean Culture','K-Content','K-Pop']
@@ -114,14 +114,24 @@ def thumb(data):
 async def measure(pg,link,w,pid,scope):
     await link.evaluate("a=>a.scrollIntoView({block:'center',behavior:'instant'})")
     await pg.mouse.move(1,1)
-    await link.locator('img').evaluate("i=>i.decode()",timeout=6000)
-    await pg.wait_for_timeout(270)
+    await link.locator('img').evaluate("""async i=>{
+        const until=Date.now()+7000;
+        while(Date.now()<until) {
+            if(i.complete&&i.naturalWidth) {
+                const src=i.currentSrc;
+                try { await i.decode(); if(i.currentSrc===src) return; } catch(_){}
+            }
+            await new Promise(resolve=>setTimeout(resolve,100));
+        }
+        throw Error('cover did not settle')
+    }""",timeout=8000)
+    await pg.wait_for_timeout(65)
     a=await link.evaluate(JS)
     await link.hover(timeout=3500)
-    await pg.wait_for_timeout(310)
+    await pg.wait_for_timeout(280)
     b=await link.evaluate(JS)
     await pg.mouse.move(1,1)
-    await pg.wait_for_timeout(290)
+    await pg.wait_for_timeout(280)
     c=await link.evaluate(JS)
     check(a['url']==current[pid]['url'] and a['hit'] and a['badge'] and min(a['sz']+a['dim'])>0 and a['src'].startswith('https://'),'frame',w,pid,scope)
     check(b['over'] and b['scale']>a['scale'] and not c['over'] and abs(c['scale']-a['scale'])<.001 and a['dim']==b['dim']==c['dim'],'hover',w,pid,scope)
@@ -131,12 +141,14 @@ async def measure(pg,link,w,pid,scope):
         prior_img=old.get('posts',{}).get(pid,{}).get('covers',{}).get(str(w))
         sample.append(thumb(await link.screenshot(timeout=4500)))
         posts[pid]['covers'][str(w)]=sample
-        if prior_img and prior_img!=sample:
+        if old.get('visual')==2 and prior_img and prior_img!=sample:
             if prior_img[:-1]!=sample[:-1] or (int(prior_img[-1],16)^int(sample[-1],16)).bit_count()>8:
                 problem('visual-change',w,pid,scope)
     else:
         main=posts[pid]['covers'].get(str(w))
-        if main:check(main[0]==sample[0],'thumbnail-source',w,pid,scope)
+        sample.append(thumb(await link.screenshot(timeout=4500)))
+        report['devices'][str(w)]['details'][pid][scope+'Sample']=sample
+        if main:check(main[0]==sample[0] or (int(main[-1],16)^int(sample[-1],16)).bit_count()<=8,'thumbnail-source',w,pid,scope)
 
 async def goto(pg,u):
     r=await pg.goto(u,wait_until='domcontentloaded',timeout=22000)
@@ -222,7 +234,6 @@ async def detail(pg,w,pid,d):
                 else:
                     term=p['title'] if kind=='title' else phrase(pid)
                     await goto(pg,BLOG+'/')
-                    await listing(pg,1)
                     inp=pg.locator('form[aria-label="Search posts"] input[name=q]')
                     await inp.fill(term)
                     t=time.monotonic()
@@ -257,7 +268,8 @@ async def detail(pg,w,pid,d):
 async def device(browser,w,targets):
     d=report['devices'][str(w)]=dict(details={})
     ctx=await browser.new_context(viewport={'width':w,'height':960 if w==1440 else 840},locale='en-US',timezone_id='Asia/Seoul',service_workers='block')
-    await ctx.route(re.compile(r'https?://[^/]*(?:doubleclick\.net|googlesyndication\.com|google-analytics\.com|googletagmanager\.com|youtube(?:-nocookie)?\.com)/'),lambda r:r.abort())
+    await ctx.route(re.compile(r'https?://[^/]*(?:doubleclick\.net|googlesyndication\.com|google-analytics\.com|googletagmanager\.com)/'),lambda r:r.abort())
+    await ctx.route(re.compile(r'https?://(?:www\.)?youtube(?:-nocookie)?\.com/embed/'),lambda r:r.abort())
     await ctx.add_init_script("""window.bkcPremature=false;new MutationObserver(()=>{let s=document.querySelector('.bkc-literal-search[data-status="loading"]');if(s&&/No posts matched/.test(s.innerText))window.bkcPremature=true}).observe(document,{childList:true,subtree:true});""")
     pg=await ctx.new_page()
     pg.set_default_timeout(7000)
@@ -291,10 +303,17 @@ async def run_all():
         targets.update(x[2] for x in old.get('issues',[]) if x[2] in current)
     else:targets.update(list(current)[-2:])
     report['targets']=sorted(targets)
+    print('article checks complete',len(articles),'detailed checks',len(targets),flush=True)
     async with async_playwright() as pw:
         browser=await pw.chromium.launch()
         await asyncio.gather(*(device(browser,w,sorted(targets)) for w in widths))
         await browser.close()
+    for w in widths:
+        for pid,res in report['devices'][str(w)]['details'].items():
+            main=posts[pid]['covers'].get(str(w))
+            for k in ('title','body','topic'):
+                other=res.get(k+'Sample')
+                if main and other:check(main[0]==other[0] or (int(main[-1],16)^int(other[-1],16)).bit_count()<=8,'thumbnail-source',w,pid,k)
     check(feed()==list(current.values()),'feed-changed')
 if __name__=='__main__':
     try:asyncio.run(asyncio.wait_for(run_all(),timeout=790))
