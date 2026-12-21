@@ -111,7 +111,7 @@ JS="""a=>{
 def thumb(data):
     im=Image.open(io.BytesIO(data)).convert('L').resize((9,8))
     return '%016x'%sum((im.getpixel((j%8,j//8))>im.getpixel((j%8+1,j//8)))<<j for j in range(64))
-async def measure(pg,link,w,pid,scope):
+async def single_measure(pg,link,w,pid,scope):
     await link.evaluate("a=>a.scrollIntoView({block:'center',behavior:'instant'})")
     await pg.mouse.move(1,1)
     await link.locator('img').evaluate("""async i=>{
@@ -128,10 +128,10 @@ async def measure(pg,link,w,pid,scope):
     await pg.wait_for_timeout(65)
     a=await link.evaluate(JS)
     await link.hover(timeout=3500)
-    await pg.wait_for_timeout(280)
+    await link.evaluate("""async a=>{await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));await Promise.allSettled(a.querySelector("img").getAnimations().map(x=>x.finished))}""")
     b=await link.evaluate(JS)
     await pg.mouse.move(1,1)
-    await pg.wait_for_timeout(280)
+    await link.evaluate("""async a=>{await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));await Promise.allSettled(a.querySelector("img").getAnimations().map(x=>x.finished))}""")
     c=await link.evaluate(JS)
     check(a['url']==current[pid]['url'] and a['hit'] and a['badge'] and min(a['sz']+a['dim'])>0 and a['src'].startswith('https://'),'frame',w,pid,scope)
     check(b['over'] and b['scale']>a['scale'] and not c['over'] and abs(c['scale']-a['scale'])<.001 and a['dim']==b['dim']==c['dim'],'hover',w,pid,scope)
@@ -149,6 +149,18 @@ async def measure(pg,link,w,pid,scope):
         sample.append(thumb(await link.screenshot(timeout=4500)))
         report['devices'][str(w)]['details'][pid][scope+'Sample']=sample
         if main:check(main[0]==sample[0] or (int(main[-1],16)^int(sample[-1],16)).bit_count()<=8,'thumbnail-source',w,pid,scope)
+
+async def measure(pg,link,w,pid,scope):
+    try:
+        await single_measure(pg,link,w,pid,scope)
+    except Exception:
+        report.setdefault('retries',[]).append([w,pid,scope])
+        await pg.reload(wait_until='domcontentloaded',timeout=22000)
+        if scope in ('home','topic'):
+            await pg.locator('.blog-posts[data-bkc-page]').wait_for(state='attached',timeout=15000)
+        else:
+            await pg.locator('.bkc-literal-search[data-status="complete"]').wait_for(timeout=20000)
+        await single_measure(pg,link,w,pid,scope)
 
 async def goto(pg,u):
     r=await pg.goto(u,wait_until='domcontentloaded',timeout=22000)
@@ -266,10 +278,12 @@ async def detail(pg,w,pid,d):
             print(w,pid,kind,str(e).splitlines()[0][:120])
             result[kind]=False
 async def device(browser,w,targets):
+    await asyncio.sleep({1440:0,393:2,360:4}[w])
     d=report['devices'][str(w)]=dict(details={})
     ctx=await browser.new_context(viewport={'width':w,'height':960 if w==1440 else 840},locale='en-US',timezone_id='Asia/Seoul',service_workers='block')
     await ctx.route(re.compile(r'https?://[^/]*(?:doubleclick\.net|googlesyndication\.com|google-analytics\.com|googletagmanager\.com)/'),lambda r:r.abort())
     await ctx.route(re.compile(r'https?://(?:www\.)?youtube(?:-nocookie)?\.com/embed/'),lambda r:r.abort())
+    ctx.on('requestfailed',lambda req:print('image fetch failed',w,urlsplit(req.url).hostname,req.failure,flush=True) if req.resource_type=='image' and 'visitbusan' in req.url else None)
     await ctx.add_init_script("""window.bkcPremature=false;new MutationObserver(()=>{let s=document.querySelector('.bkc-literal-search[data-status="loading"]');if(s&&/No posts matched/.test(s.innerText))window.bkcPremature=true}).observe(document,{childList:true,subtree:true});""")
     pg=await ctx.new_page()
     pg.set_default_timeout(7000)
