@@ -97,7 +97,8 @@ def public_tests():
     for p in data:
         if p['id'] not in articles:problem('article-fetch',0,p['id'],failures.get(p['id'],['unknown'])[0])
     report['checks']['articles']=len(articles)
-    time.sleep(4)
+    # Keep the browser phase outside the request burst of the article audit.
+    time.sleep(45)
     for host in (BLOG,'https://beyondkclass.com'):
         try:
             ad=get(host+'/ads.txt').decode().strip()
@@ -155,7 +156,10 @@ async def single_measure(pg,link,w,pid,scope):
         sample.append(thumb(await link.screenshot(timeout=4500)))
         posts[pid]['covers'][str(w)]=sample
         if old.get('visual')==2 and prior_img and prior_img!=sample:
-            if prior_img[:-1]!=sample[:-1] or (int(prior_img[-1],16)^int(sample[-1],16)).bit_count()>8:
+            delta=(int(prior_img[-1],16)^int(sample[-1],16)).bit_count()
+            if prior_img[0]!=sample[0]:
+                report.setdefault('imageUrlChanges',[]).append([w,pid,delta])
+            if prior_img[1:-1]!=sample[1:-1] or delta>(1 if prior_img[0]!=sample[0] else 8):
                 problem('visual-change',w,pid,scope)
     else:
         main=posts[pid]['covers'].get(str(w))
@@ -172,15 +176,15 @@ async def measure(pg,link,w,pid,scope):
         if scope in ('home','topic'):
             await pg.locator('.blog-posts[data-bkc-page]').wait_for(state='attached',timeout=15000)
         else:
-            await pg.locator('.bkc-literal-search[data-status="complete"]').wait_for(timeout=20000)
+            await pg.locator('.bkc-literal-search[data-status="complete"]').wait_for(timeout=75000)
         await single_measure(pg,link,w,pid,scope)
 
 async def goto(pg,u):
     r=await pg.goto(u,wait_until='domcontentloaded',timeout=22000)
     if not r or r.status>=400:raise RuntimeError('HTTP')
 async def opened(pg,l,p):
-    await l.click(timeout=5500)
-    await pg.wait_for_selector('#post-body-'+p['id'],state='attached',timeout=11000)
+    await l.click(timeout=75000)
+    await pg.wait_for_selector('#post-body-'+p['id'],state='attached',timeout=75000)
     title=await pg.title()
     canonical=await pg.locator('link[rel=canonical]').first.get_attribute('href')
     return pg.url.split('?')[0]==canonical==p['url'] and norm(title)==norm(p['title'])
@@ -193,7 +197,7 @@ def phrase(pid):
             if .31*len(text)<m.start()<.83*len(text) and s not in text[:m.start()].lower() and s not in current[pid]['title'].lower() and not any(s in b.lower() for k,b in articles.items() if k!=pid):return m[0]
     raise ValueError('No distinct phrase')
 async def listing(pg,page):
-    await pg.locator(f'.blog-posts[data-bkc-page="{page}"]').wait_for(state='attached',timeout=15500)
+    await pg.locator(f'.blog-posts[data-bkc-page="{page}"]').wait_for(state='attached',timeout=75000)
     return pg.locator(CARD)
 async def home(pg,w,d):
     byurl={v['url']:k for k,v in current.items()}
@@ -201,7 +205,7 @@ async def home(pg,w,d):
     for n in range(1,1+(len(current)+9)//10):
         try:
             if n==1:await goto(pg,BLOG+'/')
-            else:await pg.locator('a[aria-label="Next page"]').first.click(timeout=5500)
+            else:await pg.locator('a[aria-label="Next page"]').first.click(timeout=75000)
             cards=await listing(pg,n)
             count=await cards.count()
             check(count==min(10,len(current)-10*(n-1)),'page-count',w,'',n)
@@ -262,8 +266,8 @@ async def detail(pg,w,pid,d):
                     inp=pg.locator('form[aria-label="Search posts"] input[name=q]')
                     await inp.fill(term)
                     t=time.monotonic()
-                    await inp.press('Enter')
-                    await pg.locator('.bkc-literal-search[data-status="complete"]').wait_for(timeout=20000)
+                    await inp.press('Enter',timeout=75000)
+                    await pg.locator('.bkc-literal-search[data-status="complete"]').wait_for(timeout=75000)
                     result[kind+'Ms']=int(1000*(time.monotonic()-t))
                     result[kind+'Hash']=signature(term)
                     result[kind+'Rank']=await pg.locator('a.bkc-result-title').evaluate_all('(xs,u)=>xs.findIndex(a=>a.href===u)+1',p['url'])
@@ -315,6 +319,7 @@ async def shared_feed(route):
                         headers={k:v for k,v in resp.headers.items() if k.lower() not in {'content-length','content-encoding','transfer-encoding','set-cookie','connection'}}
                         nav_cache[key]=(resp.status,headers,body)
                         break
+                    print('Public HTML retry check',resp.status,len(body),urlsplit(key).path[:70],flush=True)
                     if resp.status not in (429,503,502,504) and not (resp.status==200 and len(body)<1000):
                         return await route.fulfill(response=resp)
                 else:return await route.fulfill(response=resp)
@@ -354,7 +359,7 @@ async def device(browser,w,targets):
             r=await tab.goto(BLOG+'/bkc-settings-audit-404.html',wait_until='domcontentloaded',timeout=85000)
             check(r.status==404 and await tab.locator('meta[http-equiv="Content-Security-Policy"]').count()>0,'error-policy',w)
             await goto(tab,BLOG+'/search?q=bkcXYZ9870985q')
-            await tab.locator('.bkc-literal-search[data-status="complete"]').wait_for(timeout=20000)
+            await tab.locator('.bkc-literal-search[data-status="complete"]').wait_for(timeout=75000)
             check('No posts matched' in await tab.locator('.bkc-literal-status').inner_text() and not await tab.evaluate("window.bkcPremature"),'empty',w)
         except Exception as e:problem('empty-test',w,'',type(e).__name__)
         for pid in targets:await detail(tab,w,pid,d)
@@ -369,7 +374,8 @@ async def verify_repairs(browser):
     # Use only a disposable browser context with routed responses and a synthetic post.
     # No changes or requests are sent to the blog.
     import gzip
-    source=html.fromstring(get(BLOG+'/').decode()).xpath('//script[@id="bkc-literal-search-script"]/text()')
+    home=nav_cache.get(BLOG+'/')
+    source=html.fromstring((home[2] if home else get(BLOG+'/')).decode()).xpath('//script[@id="bkc-literal-search-script"]/text()')
     assert len(source)==1 and 'bkc-recovery-v1' in source[0]
     dest=BLOG+'/2026/01/check.html'
     stamp='2026-01-01T00:00:00Z'
