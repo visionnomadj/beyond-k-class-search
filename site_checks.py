@@ -308,6 +308,55 @@ async def device(browser,w,targets):
                 problem('pending-detail',w,pid)
             else:await detail(pg,w,pid,d)
     finally:await ctx.close()
+async def verify_repairs(browser):
+    # Use only a disposable browser context with routed responses and a synthetic post.
+    # No changes or requests are sent to the blog.
+    import gzip
+    source=html.fromstring(get(BLOG+'/').decode()).xpath('//script[@id="bkc-literal-search-script"]/text()')
+    assert len(source)==1 and 'bkc-recovery-v1' in source[0]
+    dest=BLOG+'/2026/01/check.html'
+    stamp='2026-01-01T00:00:00Z'
+    title='Weather '+'K'*180
+    image='https://i.ytimg.com/vi/aaaaaaaaaaa/hqdefault.jpg'
+    body='A middle phrase known only to this test.'
+    row=dict(id='11',url=dest,updated=stamp,date=stamp,title=title,body=body,labels=['Korean Culture'],thumbnail=image)
+    data=gzip.compress(json.dumps([row]).encode(),mtime=0)
+    h=hashlib.sha256(data).hexdigest()
+    manifest=dict(format=1,version=h,parts=[h],count=1)
+    item={'id':{'$t':'tag:blogger.com,1999:blog-4159019859652747806.post-11'},'link':[{'rel':'alternate','href':dest}],'updated':{'$t':stamp},'published':{'$t':stamp},'title':{'$t':title},'category':[{'term':'Korean Culture'}],'media$thumbnail':{'url':image}}
+    feed_data={'feed':{'openSearch$totalResults':{'$t':'1'},'openSearch$startIndex':{'$t':'1'},'entry':[item]}}
+    mock='''<!doctype html><meta charset="utf-8"><style>
+    body{margin:0}.bkc-card-cover{display:block;width:100%;height:40px}
+    .bkc-card-cover img{width:70px;height:30px}h2{white-space:nowrap}
+    </style><main id="Blog1"><div class="blog-posts"></div></main><script>'''+source[0]+'''</script>'''
+    for w in widths:
+        ctx=await browser.new_context(viewport={'width':w,'height':900},service_workers='block')
+        count=0
+        async def route(r):
+            nonlocal count
+            u=r.request.url
+            if u.startswith(BLOG+'/search?'):return await r.fulfill(content_type='text/html',body=mock)
+            if u.startswith(BLOG+'/feeds/'):return await r.fulfill(json=feed_data)
+            if u==BLOG+'/sitemap.xml':return await r.fulfill(content_type='application/xml',body='<urlset><url><loc>'+dest+'</loc><lastmod>'+stamp+'</lastmod></url></urlset>')
+            if u==PAGES+'manifest.json':return await r.fulfill(json=manifest,headers={'access-control-allow-origin':'*'})
+            if u==PAGES+h+'.bin':
+                count+=1
+                return await r.fulfill(body=data if count>1 else b'damaged',headers={'access-control-allow-origin':'*'})
+            if u==image:return await r.fulfill(content_type='image/svg+xml',body='<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540"/>')
+            await r.abort()
+        try:
+            await ctx.route('**/*',route)
+            tab=await ctx.new_page()
+            tab.set_default_timeout(6500)
+            await tab.goto(BLOG+'/search?q=middle',wait_until='domcontentloaded')
+            await tab.locator('.bkc-literal-search[data-status="complete"] .bkc-search-excerpt mark').first.wait_for()
+            assert count==2 and await tab.locator('.bkc-search-excerpt mark').first.inner_text()=='middle'
+            link=tab.locator('a.bkc-card-cover').first
+            await link.evaluate("a=>a.href='/lost.html'")
+            await tab.wait_for_function("""url=>{const a=document.querySelector('.bkc-card-cover'),i=a?.querySelector('img');return a?.href===url && i?.naturalWidth>0 && Math.abs(a.clientWidth*9/16-a.clientHeight)<2 && i.offsetWidth===a.clientWidth && document.documentElement.scrollWidth<=innerWidth+1}""",arg=dest)
+            report.setdefault('recoveryTest',{})[str(w)]='pass'
+        finally:await ctx.close()
+
 async def run_all():
     public_tests()
     previous=old.get('posts',{})
@@ -321,6 +370,11 @@ async def run_all():
     async with async_playwright() as pw:
         browser=await pw.chromium.launch()
         await asyncio.gather(*(device(browser,w,sorted(targets)) for w in widths))
+        try:await verify_repairs(browser)
+        except Exception as err:
+            import traceback
+            traceback.print_exc(limit=3)
+            problem('recovery-fixture',0,'',type(err).__name__)
         await browser.close()
     for w in widths:
         for pid,res in report['devices'][str(w)]['details'].items():
