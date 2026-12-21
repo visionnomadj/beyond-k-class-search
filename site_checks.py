@@ -57,11 +57,13 @@ def public_tests():
         report['checks']['index']=len(search)
         check(len(search)==len(data)==m['count'] and set(search)==set(current),'index-count')
     except Exception:problem('index-fetch')
+    failures={}
     def read(p):
         pid=p['id']
-        for suffix in ('','?m=0','?m=1'):
+        for suffix in ('?m=0','','?m=1'):
             try:
-                d=html.fromstring(get(p['url']+suffix).decode())
+                raw=get(p['url']+suffix)
+                d=html.fromstring(raw.decode())
                 body=d.get_element_by_id('post-body-'+pid)
                 check(d.xpath('//link[@rel="canonical"]/@href')==[p['url']],'canonical',0,pid)
                 check(not d.xpath('//meta[@http-equiv="Content-Security-Policy" and contains(@content,"script-src-elem")]'),'post-policy',0,pid)
@@ -80,10 +82,18 @@ def public_tests():
                 check(all(item.get(k)==p[k] for k in ['url','title','updated']) and item.get('body')==text,'index-body',0,pid)
                 posts[pid]['text']=signature(text)
                 return
-            except Exception:continue
-        problem('article-fetch',0,pid)
+            except Exception as err:
+                failures[pid]=[type(err).__name__,len(raw) if 'raw' in locals() else 0]
+        return
     urls={p['url'] for p in data}
     with ThreadPoolExecutor(4) as pool:list(pool.map(read,data))
+    retry=[p for p in data if p['id'] not in articles]
+    if retry:
+        print('Read retries',len(retry),list(failures.values())[:4],flush=True)
+        time.sleep(6)
+        with ThreadPoolExecutor(2) as pool:list(pool.map(read,retry))
+    for p in data:
+        if p['id'] not in articles:problem('article-fetch',0,p['id'],failures.get(p['id'],['unknown'])[0])
     report['checks']['articles']=len(articles)
     for host in (BLOG,'https://beyondkclass.com'):
         try:
@@ -362,9 +372,12 @@ async def run_all():
     previous=old.get('posts',{})
     targets={list(current)[-1]}
     if previous:
-        targets.update(k for k,v in posts.items() if any(previous.get(k,{}).get(f)!=v.get(f) for f in ('stamp','text')))
-        targets.update(x[2] for x in old.get('issues',[]) if x[2] in current)
+        targets.update(k for k,v in posts.items() if previous.get(k,{}).get('stamp')!=v['stamp'] or (previous.get(k,{}).get('text') and previous[k]['text']!=v.get('text')))
+        targets.update(x[2] for x in old.get('issues',[]) if x[2] in current and x[0]!='article-fetch')
     else:targets.update(list(current)[-2:])
+    if len(articles)!=len(current):
+        problem('incomplete',0,'','originals')
+        targets.intersection_update(articles)
     report['targets']=sorted(targets)
     print('article checks complete',len(articles),'detailed checks',len(targets),flush=True)
     async with async_playwright() as pw:
