@@ -55,7 +55,7 @@ def extract(body):
 
 def read_post(p):
     problems=[]
-    for delay,suffix in ((0.45,'?m=0'),(3,''),(10,'?m=1')):
+    for delay,suffix in ((1.38,'?m=0'),(6,''),(18,'?m=1')):
         time.sleep(delay)
         try:
             raw=get(p['url']+suffix)
@@ -111,7 +111,7 @@ def plan(posts,old,report):
     prev=old.get('recovery',{})
     keep={k:v for k,v in prev.get('covers',{}).items() if k in known and v==known[k]['updated']}
     state=dict(run=prev.get('run',''),covers=keep)
-    if report.get('schema')!=2 or report.get('status')!='review' or not re.fullmatch('[0-9]{6,20}',run) or run==state['run']:
+    if report.get('schema')!=2 or report.get('status')!='review' or not re.fullmatch('[0-9]{6,20}',run) or (str(state['run']).isdigit() and int(run)<=int(state['run'])):
         return state,False
     if report.get('count')!=len(posts) or report.get('checks',{}).get('articles')!=len(posts):return state,False
     if any(report.get('posts',{}).get(p['id'],{}).get('path')!=p['url'][len(BLOG):] for p in posts):return state,False
@@ -127,6 +127,7 @@ def main():
     posts=feed()
     version=digest(encode(posts))
     old=json.loads(Path('published.json').read_bytes()) if Path('published.json').exists() else {}
+    report={}
     try:
         report=json.loads(get('https://raw.githubusercontent.com/visionnomadj/beyond-k-class-search/site-reports/result.json'))
         state,heal=plan(posts,old,report)
@@ -139,7 +140,14 @@ def main():
                 return
         except Exception:pass
         heal=True
-    manifest=build(posts,{} if heal else old)
+    # Only re-read affected posts when verified shards are still intact.
+    # Missing files and invalid hashes already force the corresponding reads.
+    bad=set()
+    if heal and state['run'] and state['run']==str(report.get('run')):
+        bad={pid for code,_,pid,_ in report['issues'] if code=='index-body'}
+    def verified(h):
+        return [row for row in prior(h) if row['id'] not in bad]
+    manifest=build(posts,old,load=verified)
     manifest['recovery']=state
     (OUT/'manifest.json').write_bytes(encode(manifest))
     if heal:
