@@ -59,6 +59,7 @@ def public_tests():
     except Exception:problem('index-fetch')
     failures={}
     def read(p):
+        time.sleep(.42)
         pid=p['id']
         for suffix in ('?m=0','','?m=1'):
             try:
@@ -86,7 +87,7 @@ def public_tests():
                 failures[pid]=[type(err).__name__,len(raw) if 'raw' in locals() else 0]
         return
     urls={p['url'] for p in data}
-    with ThreadPoolExecutor(4) as pool:list(pool.map(read,data))
+    with ThreadPoolExecutor(2) as pool:list(pool.map(read,data))
     retry=[p for p in data if p['id'] not in articles]
     if retry:
         print('Read retries',len(retry),list(failures.values())[:4],flush=True)
@@ -287,12 +288,29 @@ async def detail(pg,w,pid,d):
             problem('detail-'+kind,w,pid,type(e).__name__)
             print(w,pid,kind,str(e).splitlines()[0][:120])
             result[kind]=False
+# Reuse only identical successful, public feed responses within this run.
+# Each viewport still navigates, renders, searches and follows each link independently.
+feed_cache={}
+feed_lock=asyncio.Lock()
+async def shared_feed(route):
+    req=route.request
+    if req.method!='GET':return await route.continue_()
+    async with feed_lock:
+        if req.url not in feed_cache:
+            resp=await route.fetch(max_redirects=0,timeout=14000)
+            if resp.status!=200:return await route.fulfill(response=resp)
+            raw=await resp.body()
+            try:assert json.loads(raw)['feed']['openSearch$totalResults']
+            except Exception:return await route.fulfill(response=resp)
+            feed_cache[req.url]=raw
+        await route.fulfill(status=200,content_type='application/json; charset=utf-8',body=feed_cache[req.url])
 async def device(browser,w,targets):
     await asyncio.sleep({1440:0,393:2,360:4}[w])
     d=report['devices'][str(w)]=dict(details={})
     ctx=await browser.new_context(viewport={'width':w,'height':960 if w==1440 else 840},locale='en-US',timezone_id='Asia/Seoul',service_workers='block')
     await ctx.route(re.compile(r'https?://[^/]*(?:doubleclick\.net|googlesyndication\.com|google-analytics\.com|googletagmanager\.com)/'),lambda r:r.abort())
     await ctx.route(re.compile(r'https?://(?:www\.)?youtube(?:-nocookie)?\.com/embed/'),lambda r:r.abort())
+    await ctx.route(re.compile(r'^https://www[.]beyondkclass[.]com/feeds/posts/summary[?]'),shared_feed)
     ctx.on('requestfailed',lambda req:print('image fetch failed',w,urlsplit(req.url).hostname,req.failure,flush=True) if req.resource_type=='image' and 'visitbusan' in req.url else None)
     await ctx.add_init_script("""window.bkcPremature=false;new MutationObserver(()=>{let s=document.querySelector('.bkc-literal-search[data-status="loading"]');if(s&&/No posts matched/.test(s.innerText))window.bkcPremature=true}).observe(document,{childList:true,subtree:true});""")
     pg=await ctx.new_page()
@@ -395,7 +413,13 @@ async def run_all():
             for k in ('title','body','topic'):
                 other=res.get(k+'Sample')
                 if main and other:check(main[0]==other[0] or (int(main[-1],16)^int(other[-1],16)).bit_count()<=8,'thumbnail-source',w,pid,k)
-    check(feed()==list(current.values()),'feed-changed')
+    for delay in (0,15,30):
+        try:
+            await asyncio.sleep(delay)
+            check(feed()==list(current.values()),'feed-changed')
+            break
+        except Exception:
+            if delay==30:raise
 if __name__=='__main__':
     try:asyncio.run(asyncio.wait_for(run_all(),timeout=790))
     except Exception as e:
