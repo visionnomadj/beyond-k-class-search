@@ -47,3 +47,30 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git commit -m 'Record updated public search manifest'
           git push origin HEAD:main
+      - if: steps.index.outputs.healed == 'true'
+        name: Verify deployed repair on desktop and both mobile widths
+        run: |
+          python -m pip install --only-binary=:all: playwright==1.56.0 pillow==11.3.0
+          python -m playwright install chromium --only-shell
+          python - <<'PY'
+          import json, time
+          from build import PAGES,get
+          for pause in (0,10,20,30,45):
+              time.sleep(pause)
+              try:
+                  if json.loads(get(PAGES+'manifest.json')) == json.load(open('next.json')):break
+              except Exception:pass
+          else:raise SystemExit("Public deployment not yet visible")
+          PY
+          python site_checks.py
+          python - <<'PY'
+          import json
+          r=json.load(open('result.json'))
+          m=json.load(open('next.json'))
+          proof=dict(at=r['at'],run=r['run'],source=m['recovery']['run'],status=r['status'],count=r['count'],issues=r['issues'],widths={w:d.get('covers',0) for w,d in r['devices'].items()})
+          with open('last-recovery.json','w') as f:json.dump(proof,f)
+          PY
+          git add -- last-recovery.json
+          git commit -m 'Record post-repair browser checks'
+          git push origin HEAD:main
+          python -c "import json; assert json.load(open('result.json'))['status']=='pass'"
