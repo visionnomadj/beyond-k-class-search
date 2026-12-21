@@ -59,9 +59,10 @@ def public_tests():
     except Exception:problem('index-fetch')
     failures={}
     def read(p):
-        time.sleep(.42)
+        time.sleep(1.38)
         pid=p['id']
-        for suffix in ('?m=0','','?m=1'):
+        for pause,suffix in ((0,'?m=0'),(5,''),(15,'?m=1')):
+            time.sleep(pause)
             try:
                 raw=get(p['url']+suffix)
                 d=html.fromstring(raw.decode())
@@ -96,15 +97,16 @@ def public_tests():
     for p in data:
         if p['id'] not in articles:problem('article-fetch',0,p['id'],failures.get(p['id'],['unknown'])[0])
     report['checks']['articles']=len(articles)
+    time.sleep(4)
     for host in (BLOG,'https://beyondkclass.com'):
         try:
-            import subprocess
-            ad=subprocess.check_output(['curl','--proto','=https','-fsSL','--max-time','18',host+'/ads.txt']).decode().strip()
+            ad=get(host+'/ads.txt').decode().strip()
             check('google.com, pub-2290085119198225, DIRECT, f08c47fec0942fa0' in ad.splitlines(),'ads-txt')
         except Exception:problem('ads-fetch')
     try:
         check('Sitemap:' in get(BLOG+'/robots.txt').decode(),'robots')
         for path in ['/','/search/label/K-Pop','/p/privacy-policy.html','/p/start-here.html','/search?q=19','/search?q=bkcNoHit298136']:
+            time.sleep(.65)
             r=html.fromstring(get(BLOG+path).decode())
             policy=r.xpath('//meta[@http-equiv="Content-Security-Policy"]/@content')
             check(any('script-src-elem' in s and 'googlesyndication' not in s for s in policy)==path.startswith('/search?'),'policy')
@@ -166,7 +168,7 @@ async def measure(pg,link,w,pid,scope):
         await single_measure(pg,link,w,pid,scope)
     except Exception:
         report.setdefault('retries',[]).append([w,pid,scope])
-        await pg.reload(wait_until='domcontentloaded',timeout=22000)
+        await pg.reload(wait_until='domcontentloaded',timeout=85000)
         if scope in ('home','topic'):
             await pg.locator('.blog-posts[data-bkc-page]').wait_for(state='attached',timeout=15000)
         else:
@@ -290,14 +292,41 @@ async def detail(pg,w,pid,d):
             result[kind]=False
 # Reuse only identical successful, public feed responses within this run.
 # Each viewport still navigates, renders, searches and follows each link independently.
+# Cache only same-run public HTML, never credentials, redirects or failed pages.
+nav_locks={}
+nav_limit=asyncio.Lock()
+nav_cache={}
 feed_cache={}
 feed_lock=asyncio.Lock()
 async def shared_feed(route):
     req=route.request
     if req.method!='GET':return await route.continue_()
+    if req.is_navigation_request() and req.resource_type=='document':
+        key=req.url
+        async with nav_locks.setdefault(key,asyncio.Lock()):
+            if key not in nav_cache:
+                for delay in (0,12,32):
+                    await asyncio.sleep(delay)
+                    async with nav_limit:
+                        await asyncio.sleep(.6)
+                        resp=await route.fetch(max_redirects=0,timeout=18000)
+                    body=await resp.body()
+                    if resp.status in (200,404) and b'<!doctype html' in body[:500].lower() and len(body)>8000:
+                        headers={k:v for k,v in resp.headers.items() if k.lower() not in {'content-length','content-encoding','transfer-encoding','set-cookie','connection'}}
+                        nav_cache[key]=(resp.status,headers,body)
+                        break
+                    if resp.status not in (429,503,502,504) and not (resp.status==200 and len(body)<1000):
+                        return await route.fulfill(response=resp)
+                else:return await route.fulfill(response=resp)
+            status,headers,body=nav_cache[key]
+        return await route.fulfill(status=status,headers=headers,body=body)
+    if '/feeds/posts/summary?' not in req.url:return await route.continue_()
     async with feed_lock:
         if req.url not in feed_cache:
-            resp=await route.fetch(max_redirects=0,timeout=14000)
+            for pause in (0,4,9):
+                await asyncio.sleep(pause)
+                resp=await route.fetch(max_redirects=0,timeout=14000)
+                if resp.status not in (429,503):break
             if resp.status!=200:return await route.fulfill(response=resp)
             raw=await resp.body()
             try:assert json.loads(raw)['feed']['openSearch$totalResults']
@@ -310,7 +339,7 @@ async def device(browser,w,targets):
     ctx=await browser.new_context(viewport={'width':w,'height':960 if w==1440 else 840},locale='en-US',timezone_id='Asia/Seoul',service_workers='block')
     await ctx.route(re.compile(r'https?://[^/]*(?:doubleclick\.net|googlesyndication\.com|google-analytics\.com|googletagmanager\.com)/'),lambda r:r.abort())
     await ctx.route(re.compile(r'https?://(?:www\.)?youtube(?:-nocookie)?\.com/embed/'),lambda r:r.abort())
-    await ctx.route(re.compile(r'^https://www[.]beyondkclass[.]com/feeds/posts/summary[?]'),shared_feed)
+    await ctx.route(re.compile(r'^https://www[.]beyondkclass[.]com/'),shared_feed)
     ctx.on('requestfailed',lambda req:print('image fetch failed',w,urlsplit(req.url).hostname,req.failure,flush=True) if req.resource_type=='image' and 'visitbusan' in req.url else None)
     await ctx.add_init_script("""window.bkcPremature=false;new MutationObserver(()=>{let s=document.querySelector('.bkc-literal-search[data-status="loading"]');if(s&&/No posts matched/.test(s.innerText))window.bkcPremature=true}).observe(document,{childList:true,subtree:true});""")
     pg=await ctx.new_page()
@@ -322,7 +351,7 @@ async def device(browser,w,targets):
             await directory(tab,w,d)
         except Exception as e:problem('directory',w,'',type(e).__name__)
         try:
-            r=await tab.goto(BLOG+'/bkc-settings-audit-404.html',wait_until='domcontentloaded',timeout=16000)
+            r=await tab.goto(BLOG+'/bkc-settings-audit-404.html',wait_until='domcontentloaded',timeout=85000)
             check(r.status==404 and await tab.locator('meta[http-equiv="Content-Security-Policy"]').count()>0,'error-policy',w)
             await goto(tab,BLOG+'/search?q=bkcXYZ9870985q')
             await tab.locator('.bkc-literal-search[data-status="complete"]').wait_for(timeout=20000)
