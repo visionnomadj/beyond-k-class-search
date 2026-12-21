@@ -99,16 +99,24 @@ def public_tests():
     report['checks']['articles']=len(articles)
     # Keep the browser phase outside the request burst of the article audit.
     time.sleep(45)
+    def static_get(url):
+        for pause in (0,12,45):
+            time.sleep(pause)
+            try:
+                raw=get(url)
+                if len(raw)>0 and (not url.endswith('.html') or len(raw)>8000):return raw
+            except Exception as e:print('Static retry',type(e).__name__,url,flush=True)
+        raise ValueError('Could not verify public document')
     for host in (BLOG,'https://beyondkclass.com'):
         try:
-            ad=get(host+'/ads.txt').decode().strip()
+            ad=static_get(host+'/ads.txt').decode().strip()
             check('google.com, pub-2290085119198225, DIRECT, f08c47fec0942fa0' in ad.splitlines(),'ads-txt')
         except Exception:problem('ads-fetch')
     try:
-        check('Sitemap:' in get(BLOG+'/robots.txt').decode(),'robots')
+        check('Sitemap:' in static_get(BLOG+'/robots.txt').decode(),'robots')
         for path in ['/','/search/label/K-Pop','/p/privacy-policy.html','/p/start-here.html','/search?q=19','/search?q=bkcNoHit298136']:
             time.sleep(.65)
-            r=html.fromstring(get(BLOG+path).decode())
+            r=html.fromstring(static_get(BLOG+path).decode())
             policy=r.xpath('//meta[@http-equiv="Content-Security-Policy"]/@content')
             check(any('script-src-elem' in s and 'googlesyndication' not in s for s in policy)==path.startswith('/search?'),'policy')
             if path=='/':check(len(r.xpath('//meta[@name="description"]/@content')[0])>40,'description')
@@ -282,12 +290,20 @@ async def detail(pg,w,pid,d):
                 result['popular']=bool(await popular.count())
                 if result['popular']:
                     toggle=pg.locator('button[aria-controls="bkc-site-guide"]').first
-                    if not await popular.is_visible() and await toggle.is_visible():await toggle.click()
+                    mobile=not await toggle.is_visible()
+                    if mobile:
+                        await pg.evaluate("window.scrollTo({top:0,behavior:'instant'})")
+                        await pg.locator('.hamburger-menu:visible').first.click(timeout=8500)
+                    elif await toggle.get_attribute('aria-expanded')=='false':await toggle.click()
+                    await popular.wait_for(state='visible',timeout=8500)
+                    await popular.evaluate("i=>i.scrollIntoView({block:'center',behavior:'instant'})")
                     if await popular.is_visible():
                         await popular.hover()
                         check(await popular.evaluate('(i,u)=>i.naturalWidth>0 && i.closest("a").href===u',p['url']),'popular',w,pid)
                     else:problem('popular-hidden',w,pid)
-                    if await toggle.is_visible() and await toggle.get_attribute('aria-expanded')=='true':await toggle.click()
+                    if mobile:await pg.locator('#bkc-site-guide .sidebar-back:visible').first.click()
+                    elif await toggle.get_attribute('aria-expanded')=='true':await toggle.click()
+                    await pg.locator('#bkc-site-guide').evaluate("e=>Promise.allSettled(e.getAnimations().map(a=>a.finished))")
             result[kind]=await opened(pg,link,p)
             check(result[kind],'destination',w,pid,kind)
         except Exception as e:
