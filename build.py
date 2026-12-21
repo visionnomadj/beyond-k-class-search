@@ -100,16 +100,51 @@ def build(posts,old,reader=read_post,load=prior):
     (OUT/'index.html').write_text('<!doctype html><html lang="en"><meta name="robots" content="noindex"><title>Beyond K Class</title><a href="https://www.beyondkclass.com/">Search Beyond K Class</a></html>',encoding='utf8')
     return manifest
 
+def plan(posts,old,report):
+    # Treat the public report as data. Never accept markup, URLs, styles or code.
+    known={p['id']:p for p in posts}
+    relevant={'index-count','index-fetch','index-body','rank','highlight','detail-title','detail-body','empty','empty-test','early-empty'}
+    covers={'thumbnail-source','frame','home','aspect','hover','coverage','destination','unexpected-link','popular'}
+    layout={'overflow','directory-overflow','listing','page-count','directory-list','link-center','directory-count'}
+    run=str(report.get('run',''))
+    prev=old.get('recovery',{})
+    keep={k:v for k,v in prev.get('covers',{}).items() if k in known and v==known[k]['updated']}
+    state=dict(run=prev.get('run',''),covers=keep)
+    if report.get('schema')!=2 or report.get('status')!='review' or not re.fullmatch('[0-9]{6,20}',run) or run==state['run']:
+        return state,False
+    if report.get('count')!=len(posts) or report.get('checks',{}).get('articles')!=len(posts):return state,False
+    if any(report.get('posts',{}).get(p['id'],{}).get('path')!=p['url'][len(BLOG):] for p in posts):return state,False
+    codes={row[0] for row in report['issues']}
+    if codes & {'incomplete','feed-changed','article-fetch'} or not codes & (covers|relevant|layout):return state,False
+    for code,_,pid,_ in report['issues']:
+        if code in {'thumbnail-source','home','frame'} and pid in known:
+            keep[pid]=known[pid]['updated']
+    state.update(run=run)
+    return state,True
+
 def main():
     posts=feed()
     version=digest(encode(posts))
-    old={}
-    if os.getenv('GITHUB_EVENT_NAME')=='schedule' and Path('published.json').exists():
-        old=json.loads(Path('published.json').read_bytes())
-        if old.get('version')==version:
-            print('No changes across',len(posts),'published posts.')
-            return
-    manifest=build(posts,old)
+    old=json.loads(Path('published.json').read_bytes()) if Path('published.json').exists() else {}
+    try:
+        report=json.loads(get('https://raw.githubusercontent.com/visionnomadj/beyond-k-class-search/site-reports/result.json'))
+        state,heal=plan(posts,old,report)
+    except Exception:
+        state,heal=plan(posts,old,{})
+    if os.getenv('GITHUB_EVENT_NAME')=='schedule' and old.get('version')==version and not heal:
+        try:
+            if json.loads(get(PAGES+'manifest.json'))==old:
+                print('No changes across',len(posts),'published posts.')
+                return
+        except Exception:pass
+        heal=True
+    manifest=build(posts,{} if heal or os.getenv('GITHUB_EVENT_NAME')!='schedule' else old)
+    manifest['recovery']=state
+    (OUT/'manifest.json').write_bytes(encode(manifest))
+    if heal:
+        print('Automatic recovery, source run',state['run'])
+        if 'GITHUB_OUTPUT' in os.environ:
+            with open(os.environ['GITHUB_OUTPUT'],'a') as f:print('healed=true',file=f)
     require(feed()==posts,'Posts changed during build. Keep previous version until next run.')
     Path('next.json').write_bytes(encode(manifest))
     print(len(posts),'public posts in',len(manifest['parts']),'compressed files')
