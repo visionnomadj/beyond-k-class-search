@@ -1,0 +1,307 @@
+"""Daily reader-facing checks. Inputs are public. Never sign in or send an ad impression."""
+import asyncio, datetime as dt, hashlib, io, json, os, re, time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import urlsplit, quote, urljoin
+from xml.etree import ElementTree as ET
+from lxml import html
+from PIL import Image
+from playwright.async_api import async_playwright
+from build import BLOG, PAGES, feed, get, prior, extract
+
+started=time.monotonic()
+widths=(1440,393,360)
+today=lambda:dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).isoformat(timespec='seconds')
+run=os.environ.get('GITHUB_RUN_ID','0')
+report=dict(schema=2,at=today(),run=run,count=0,issues=[],posts={},devices={},checks={})
+issues=report['issues']
+posts=report['posts']
+groups=['Korean Lessons','Korean Culture','K-Content','K-Pop']
+old={}
+articles={}
+current={}
+search={}
+def problem(code,w=0,pid='',detail=''):
+    row=[code,w,pid,str(detail)[:80]]
+    if row not in issues:issues.append(row)
+def check(ok,code,w=0,pid='',detail=''):
+    if not ok:problem(code,w,pid,detail)
+def signature(s):return hashlib.sha256(s.encode()).hexdigest()[:20]
+def norm(t):return ' '.join(t.split())
+def sitemap(u):
+    assert re.fullmatch(re.escape(BLOG)+r'/sitemap.xml(?:\?page=\d+)?',u)
+    x=ET.fromstring(get(u))
+    loc=[e.text for e in x.findall('.//{*}loc')]
+    if x.tag.endswith('sitemapindex'):return set().union(*(sitemap(k) for k in loc))
+    return set(loc)
+def public_tests():
+    global old,current,search
+    try:old=json.loads(get('https://raw.githubusercontent.com/visionnomadj/beyond-k-class-search/site-reports/result.json'))
+    except Exception:pass
+    data=feed()
+    assert data
+    current={p['id']:p for p in data}
+    report['count']=len(data)
+    for pid,p in current.items():
+        posts[pid]=dict(path=urlsplit(p['url']).path,stamp=signature(json.dumps(p,sort_keys=True)),covers={})
+    for pid in set(old.get('posts',{}))-set(current):problem('removed',0,pid)
+    try:
+        site=sitemap(BLOG+'/sitemap.xml')
+        check(site=={p['url'] for p in data},'sitemap')
+        report['checks']['sitemap']=len(site)
+    except Exception:problem('sitemap-fetch')
+    try:
+        m=json.loads(get(PAGES+'manifest.json'))
+        for part in m['parts']:
+            for post in prior(part):search[post['id']]=post
+        report['checks']['index']=len(search)
+        check(len(search)==len(data)==m['count'] and set(search)==set(current),'index-count')
+    except Exception:problem('index-fetch')
+    def read(p):
+        pid=p['id']
+        for suffix in ('','?m=0','?m=1'):
+            try:
+                d=html.fromstring(get(p['url']+suffix).decode())
+                body=d.get_element_by_id('post-body-'+pid)
+                check(d.xpath('//link[@rel="canonical"]/@href')==[p['url']],'canonical',0,pid)
+                check(not d.xpath('//meta[@http-equiv="Content-Security-Policy" and contains(@content,"script-src-elem")]'),'post-policy',0,pid)
+                ids=set(body.xpath('.//*[@id]/@id'))
+                for a in body.xpath('.//a[@href]'):
+                    ref=a.get('href').strip()
+                    h=urlsplit(urljoin(p['url'],ref))
+                    if ref.startswith('#') and len(ref)>1:check(ref[1:] in ids,'anchor',0,pid)
+                    if h.hostname in ('www.beyondkclass.com','beyondkclass.com') and re.match(r'^/\d{4}/\d\d/.*\.html$',h.path):
+                        check(BLOG+h.path in urls,'internal-link',0,pid)
+                imgs=body.xpath('.//img[@src and not(@role="presentation")]')
+                check(not any(not (x.get('alt') or '').strip() for x in imgs),'alt',0,pid)
+                text=extract(body)
+                articles[pid]=text
+                item=search.get(pid,{})
+                check(all(item.get(k)==p[k] for k in ['url','title','updated']) and item.get('body')==text,'index-body',0,pid)
+                posts[pid]['text']=signature(text)
+                return
+            except Exception:continue
+        problem('article-fetch',0,pid)
+    urls={p['url'] for p in data}
+    with ThreadPoolExecutor(4) as pool:list(pool.map(read,data))
+    report['checks']['articles']=len(articles)
+    for host in (BLOG,'https://beyondkclass.com'):
+        try:
+            import subprocess
+            ad=subprocess.check_output(['curl','--proto','=https','-fsSL','--max-time','18',host+'/ads.txt']).decode().strip()
+            check('google.com, pub-2290085119198225, DIRECT, f08c47fec0942fa0' in ad.splitlines(),'ads-txt')
+        except Exception:problem('ads-fetch')
+    try:
+        check('Sitemap:' in get(BLOG+'/robots.txt').decode(),'robots')
+        for path in ['/','/search/label/K-Pop','/p/privacy-policy.html','/p/start-here.html','/search?q=19','/search?q=bkcNoHit298136']:
+            r=html.fromstring(get(BLOG+path).decode())
+            policy=r.xpath('//meta[@http-equiv="Content-Security-Policy"]/@content')
+            check(any('script-src-elem' in s and 'googlesyndication' not in s for s in policy)==path.startswith('/search?'),'policy')
+            if path=='/':check(len(r.xpath('//meta[@name="description"]/@content')[0])>40,'description')
+            if 'privacy' in path:check(all(v in r.text_content() for v in ['Google Analytics','GitHub Pages']),'privacy')
+    except Exception:problem('static-page')
+    report['checks']['static']=True
+
+CARD='a.bkc-card-cover:visible,a.bkc-featured-cover-frame:visible'
+JS="""a=>{
+ const i=a.querySelector('img'), b=a.parentElement.querySelector('.bkc-card-topic'), r=a.getBoundingClientRect(), ir=i.getBoundingClientRect(),s=getComputedStyle(i);
+ const x=r.x+r.width/2,y=r.y+r.height/2;
+ return {src:i.currentSrc,dim:[r.width,r.height],fit:s.objectFit,pos:s.objectPosition,sz:[i.naturalWidth,i.naturalHeight],badge:!!b&&b.getBoundingClientRect().bottom<=r.top+1,hit:document.elementFromPoint(x,y)?.closest('a')===a,over:a.matches(':hover'),scale:ir.width/r.width,url:a.href};
+}"""
+def thumb(data):
+    im=Image.open(io.BytesIO(data)).convert('L').resize((9,8))
+    return '%016x'%sum((im.getpixel((j%8,j//8))>im.getpixel((j%8+1,j//8)))<<j for j in range(64))
+async def measure(pg,link,w,pid,scope):
+    await link.evaluate("a=>a.scrollIntoView({block:'center',behavior:'instant'})")
+    await pg.mouse.move(1,1)
+    await link.locator('img').evaluate("i=>i.decode()",timeout=6000)
+    await pg.wait_for_timeout(270)
+    a=await link.evaluate(JS)
+    await link.hover(timeout=3500)
+    await pg.wait_for_timeout(310)
+    b=await link.evaluate(JS)
+    await pg.mouse.move(1,1)
+    await pg.wait_for_timeout(290)
+    c=await link.evaluate(JS)
+    check(a['url']==current[pid]['url'] and a['hit'] and a['badge'] and min(a['sz']+a['dim'])>0 and a['src'].startswith('https://'),'frame',w,pid,scope)
+    check(b['over'] and b['scale']>a['scale'] and not c['over'] and abs(c['scale']-a['scale'])<.001 and a['dim']==b['dim']==c['dim'],'hover',w,pid,scope)
+    check(a['fit'] in ('contain','cover','scale-down') or abs(a['dim'][0]/a['dim'][1]-a['sz'][0]/a['sz'][1])<.03,'aspect',w,pid,scope)
+    sample=[signature(a['src']),a['fit'],a['pos'],round(b['scale'],3),*a['sz']]
+    if scope=='home':
+        prior_img=old.get('posts',{}).get(pid,{}).get('covers',{}).get(str(w))
+        sample.append(thumb(await link.screenshot(timeout=4500)))
+        posts[pid]['covers'][str(w)]=sample
+        if prior_img and prior_img!=sample:
+            if prior_img[:-1]!=sample[:-1] or (int(prior_img[-1],16)^int(sample[-1],16)).bit_count()>8:
+                problem('visual-change',w,pid,scope)
+    else:
+        main=posts[pid]['covers'].get(str(w))
+        if main:check(main[0]==sample[0],'thumbnail-source',w,pid,scope)
+
+async def goto(pg,u):
+    r=await pg.goto(u,wait_until='domcontentloaded',timeout=22000)
+    if not r or r.status>=400:raise RuntimeError('HTTP')
+async def opened(pg,l,p):
+    await l.click(timeout=5500)
+    await pg.wait_for_selector('#post-body-'+p['id'],state='attached',timeout=11000)
+    title=await pg.title()
+    canonical=await pg.locator('link[rel=canonical]').first.get_attribute('href')
+    return pg.url.split('?')[0]==canonical==p['url'] and norm(title)==norm(p['title'])
+def phrase(pid):
+    text=articles[pid]
+    for length in (7,5,4):
+        choices=list(re.finditer(r"(?<![a-zA-Z])[a-zA-Z]+(?: [a-zA-Z]+){%d}(?![a-zA-Z])"%(length-1),text))
+        for m in sorted(choices,key=lambda m:abs(m.start()-len(text)*.53)):
+            s=m[0].lower()
+            if .31*len(text)<m.start()<.83*len(text) and s not in text[:m.start()].lower() and s not in current[pid]['title'].lower() and not any(s in b.lower() for k,b in articles.items() if k!=pid):return m[0]
+    raise ValueError('No distinct phrase')
+async def listing(pg,page):
+    await pg.locator(f'.blog-posts[data-bkc-page="{page}"]').wait_for(state='attached',timeout=15500)
+    return pg.locator(CARD)
+async def home(pg,w,d):
+    byurl={v['url']:k for k,v in current.items()}
+    found=set()
+    for n in range(1,1+(len(current)+9)//10):
+        try:
+            if n==1:await goto(pg,BLOG+'/')
+            else:await pg.locator('a[aria-label="Next page"]').first.click(timeout=5500)
+            cards=await listing(pg,n)
+            count=await cards.count()
+            check(count==min(10,len(current)-10*(n-1)),'page-count',w,'',n)
+            for index in range(count):
+                link=cards.nth(index)
+                pid=byurl.get(await link.evaluate('a=>a.href'))
+                if not pid or pid in found:
+                    problem('unexpected-link',w,'',n)
+                    continue
+                found.add(pid)
+                try:await measure(pg,link,w,pid,'home')
+                except Exception as e:problem('home',w,pid,type(e).__name__)
+            check(await pg.evaluate('document.documentElement.scrollWidth<=innerWidth+1'),'overflow',w,'',n)
+        except Exception as e:
+            problem('listing',w,'',str(n)+' '+type(e).__name__)
+            break
+    d['seen']=len(found)
+    d['covers']=sum(str(w) in p['covers'] for p in posts.values())
+    check(d['covers']==len(current) and len(found)==len(current),'coverage',w)
+
+async def directory(pg,w,d):
+    await goto(pg,BLOG+'/p/start-here.html')
+    await pg.locator('#article-directory ul[aria-label]').first.wait_for(state='attached',timeout=15000)
+    actual=await pg.locator('#article-directory details').evaluate_all("""xs=>xs.map(b=>[b.querySelector("summary").textContent.trim(),Array.from(b.querySelectorAll("li a"),a=>[a.href,a.textContent.trim()])])""")
+    directory_urls=set()
+    for name,links in actual:
+        want=[x for x in current.values() if name in x['labels']]
+        if name=='Korean Lessons':want.sort(key=lambda p:int(re.search(r'Lesson (\d+)',p['title'])[1]))
+        else:want.sort(key=lambda p:p['date'],reverse=True)
+        check([[p['url'],p['title']] for p in want]==links,'directory-list',w,'',name)
+        directory_urls.update(k[0] for k in links)
+    d['directory']=len(directory_urls)
+    check(directory_urls=={p['url'] for p in current.values()},'directory-count',w)
+    check(await pg.evaluate('document.documentElement.scrollWidth<=innerWidth+1'),'directory-overflow',w)
+async def detail(pg,w,pid,d):
+    p=current[pid]
+    result=d['details'][pid]={}
+    for kind in ('start','topic','title','body'):
+        try:
+            if kind=='start':
+                await goto(pg,BLOG+'/p/start-here.html')
+                await pg.locator('#article-directory ul[aria-label]').first.wait_for(state='attached',timeout=15000)
+                section=pg.locator('#article-directory details').filter(has=pg.locator('li a[href="'+p['url']+'"]')).first
+                await section.locator('summary').click()
+                link=section.locator('li a[href="'+p['url']+'"]')
+                await link.evaluate("a=>a.scrollIntoView({block:'center',behavior:'instant'})")
+                check(await link.evaluate("""a=>{let r=a.getBoundingClientRect();return document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)?.closest('a')===a}"""),'link-center',w,pid)
+            else:
+                if kind=='topic':
+                    name=next(n for n in groups if n in p['labels'])
+                    items=[a for a in reversed(list(current.values())) if name in a['labels']]
+                    n=items.index(p)//10+1
+                    await goto(pg,BLOG+'/search/label/'+quote(name)+('?bkc-page='+str(n) if n>1 else ''))
+                    await listing(pg,n)
+                else:
+                    term=p['title'] if kind=='title' else phrase(pid)
+                    await goto(pg,BLOG+'/')
+                    await listing(pg,1)
+                    inp=pg.locator('form[aria-label="Search posts"] input[name=q]')
+                    await inp.fill(term)
+                    t=time.monotonic()
+                    await inp.press('Enter')
+                    await pg.locator('.bkc-literal-search[data-status="complete"]').wait_for(timeout=20000)
+                    result[kind+'Ms']=int(1000*(time.monotonic()-t))
+                    result[kind+'Hash']=signature(term)
+                    result[kind+'Rank']=await pg.locator('a.bkc-result-title').evaluate_all('(xs,u)=>xs.findIndex(a=>a.href===u)+1',p['url'])
+                    check(result[kind+'Rank']==1,'rank',w,pid,kind)
+                    card=pg.locator('article.bkc-literal-result').filter(has=pg.locator('a.bkc-result-title[href="'+p['url']+'"]')).first
+                    marks=card.locator(('a.bkc-result-title' if kind=='title' else '.bkc-search-excerpt')+' mark:visible')
+                    check(norm(term).casefold() in norm(' '.join(await marks.all_text_contents())).casefold(),'highlight',w,pid,kind)
+                    check(not await pg.evaluate('window.bkcPremature'),'early-empty',w,pid,kind)
+                link=pg.locator('a.bkc-card-cover[href="'+p['url']+'"]:visible').first
+                await measure(pg,link,w,pid,kind)
+                popular=pg.locator('#PopularPosts2 a[href="'+p['url']+'"] img').first
+                result['popular']=bool(await popular.count())
+                if result['popular']:
+                    toggle=pg.locator('button[aria-controls="bkc-site-guide"]').first
+                    if not await popular.is_visible() and await toggle.is_visible():await toggle.click()
+                    if await popular.is_visible():
+                        await popular.hover()
+                        check(await popular.evaluate('(i,u)=>i.naturalWidth>0 && i.closest("a").href===u',p['url']),'popular',w,pid)
+                    else:problem('popular-hidden',w,pid)
+                    if await toggle.is_visible() and await toggle.get_attribute('aria-expanded')=='true':await toggle.click()
+            result[kind]=await opened(pg,link,p)
+            check(result[kind],'destination',w,pid,kind)
+        except Exception as e:
+            problem('detail-'+kind,w,pid,type(e).__name__)
+            print(w,pid,kind,str(e).splitlines()[0][:120])
+            result[kind]=False
+async def device(browser,w,targets):
+    d=report['devices'][str(w)]=dict(details={})
+    ctx=await browser.new_context(viewport={'width':w,'height':960 if w==1440 else 840},locale='en-US',timezone_id='Asia/Seoul',service_workers='block')
+    await ctx.route(re.compile(r'https?://[^/]*(?:doubleclick\.net|googlesyndication\.com|google-analytics\.com|googletagmanager\.com|youtube(?:-nocookie)?\.com)/'),lambda r:r.abort())
+    await ctx.add_init_script("""window.bkcPremature=false;new MutationObserver(()=>{let s=document.querySelector('.bkc-literal-search[data-status="loading"]');if(s&&/No posts matched/.test(s.innerText))window.bkcPremature=true}).observe(document,{childList:true,subtree:true});""")
+    pg=await ctx.new_page()
+    pg.set_default_timeout(7000)
+    async def extra():
+        tab=await ctx.new_page()
+        tab.set_default_timeout(7500)
+        try:
+            await directory(tab,w,d)
+        except Exception as e:problem('directory',w,'',type(e).__name__)
+        try:
+            r=await tab.goto(BLOG+'/bkc-settings-audit-404.html',wait_until='domcontentloaded',timeout=16000)
+            check(r.status==404 and await tab.locator('meta[http-equiv="Content-Security-Policy"]').count()>0,'error-policy',w)
+            await goto(tab,BLOG+'/search?q=bkcXYZ9870985q')
+            await tab.locator('.bkc-literal-search[data-status="complete"]').wait_for(timeout=20000)
+            check('No posts matched' in await tab.locator('.bkc-literal-status').inner_text() and not await tab.evaluate("window.bkcPremature"),'empty',w)
+        except Exception as e:problem('empty-test',w,'',type(e).__name__)
+        for pid in targets:await detail(tab,w,pid,d)
+    try:
+        await asyncio.gather(home(pg,w,d),extra())
+        for pid in sorted({x[2] for x in issues if x[1]==w and x[2] in current}-set(targets)):
+            if len(d['details'])>=len(targets)+5:
+                problem('pending-detail',w,pid)
+            else:await detail(pg,w,pid,d)
+    finally:await ctx.close()
+async def run_all():
+    public_tests()
+    previous=old.get('posts',{})
+    targets={list(current)[-1]}
+    if previous:
+        targets.update(k for k,v in posts.items() if any(previous.get(k,{}).get(f)!=v.get(f) for f in ('stamp','text')))
+        targets.update(x[2] for x in old.get('issues',[]) if x[2] in current)
+    else:targets.update(list(current)[-2:])
+    report['targets']=sorted(targets)
+    async with async_playwright() as pw:
+        browser=await pw.chromium.launch()
+        await asyncio.gather(*(device(browser,w,sorted(targets)) for w in widths))
+        await browser.close()
+    check(feed()==list(current.values()),'feed-changed')
+if __name__=='__main__':
+    try:asyncio.run(asyncio.wait_for(run_all(),timeout=790))
+    except Exception as e:
+        import traceback
+        traceback.print_exc(limit=4)
+        problem('incomplete',0,'',type(e).__name__)
+    report.update(seconds=round(time.monotonic()-started,1),status='review' if issues else 'pass')
+    print(report['count'],report['seconds'],len(issues),issues[:6])
+    Path('result.json').write_text(json.dumps(report,separators=(',',':')),encoding='utf8')
