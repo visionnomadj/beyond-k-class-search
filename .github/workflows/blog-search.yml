@@ -57,11 +57,12 @@ jobs:
           python -m playwright install chromium --only-shell
           python - <<'PY'
           import json, time
-          from build import PAGES,get
+          from build import PAGES,get,prior
           for pause in (0,10,20,30,45):
               time.sleep(pause)
               try:
-                  if json.loads(get(PAGES+'manifest.json')) == json.load(open('next.json')):break
+                  m=json.load(open('next.json'))
+                  if json.loads(get(PAGES+'manifest.json')) == m and all(prior(h)==prior(h,'backup-') if 'prefix' in prior.__code__.co_varnames else bool(prior(h)) for h in m['parts']):break
               except Exception:pass
           else:raise SystemExit("Public deployment not yet visible")
           PY
@@ -79,13 +80,14 @@ jobs:
                   break
               time.sleep(25)
           PY
-          python site_checks.py
+          python site_checks.py --covers
           python - <<'PY'
           import json
           r=json.load(open('result.json'))
           m=json.load(open('next.json'))
           proof=dict(at=r['at'],run=r['run'],source=m['recovery']['run'],fixtures=r.get('recoveryTest',{}),status=r['status'],count=r['count'],issues=r['issues'],widths={w:d.get('covers',0) for w,d in r['devices'].items()})
-          proof.update(seconds=r['seconds'],checks=r['checks'],tested=r.get('targets',[]),links={w:[k for k,v in d['details'].items() if all(v.get(f) for f in ('start','topic','title','body'))] for w,d in r['devices'].items()})
+          proof.update(seconds=r['seconds'],checks=r['checks'],tested=r.get('targets',[]),links={w:[k for k,v in d.get('details',{}).items() if all(v.get(f) for f in ('start','topic','title','body'))] for w,d in r['devices'].items()})
+          proof.update(r)
           with open('last-recovery.json','w') as f:json.dump(proof,f)
           PY
           git config user.name 'github-actions[bot]'
