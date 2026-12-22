@@ -515,6 +515,21 @@ JS="""a=>{
 def thumb(data):
     im=Image.open(io.BytesIO(data)).convert('L').resize((9,8))
     return '%016x'%sum((im.getpixel((j%8,j//8))>im.getpixel((j%8+1,j//8)))<<j for j in range(64))
+
+def wiki_pair(src):
+    u=urlsplit(src)
+    if u.scheme!='https' or u.netloc!='upload.wikimedia.org' or u.query or u.fragment:return []
+    m=re.fullmatch(r'/wikipedia/commons/(?:thumb/)?(\w/\w\w/([^/]+\.(?:jpg|jpeg|png)))(?:/960px-\2)?',u.path,re.I)
+    if not m:return []
+    base='https://upload.wikimedia.org/wikipedia/commons/'
+    pair=[signature(base+m[1]),signature(base+'thumb/'+m[1]+'/960px-'+m[2])]
+    return pair if signature(src) in pair else []
+
+def same_asset(src,a,b):
+    return (set(wiki_pair(src))=={a[0],b[0]} and a[0]!=b[0] and a[1:4]==b[1:4]
+        and abs(a[4]*b[5]/(b[4]*a[5])-1)<.003 and min(a[4],b[4])>=960
+        and (int(a[-1],16)^int(b[-1],16)).bit_count()<=1)
+
 async def single_measure(pg,link,w,pid,scope):
     await link.evaluate("a=>a.scrollIntoView({block:'center',behavior:'instant'})")
     await pg.mouse.move(1,1)
@@ -573,11 +588,12 @@ async def single_measure(pg,link,w,pid,scope):
         prior_img=old.get('posts',{}).get(pid,{}).get('covers',{}).get(str(w))
         sample.append(thumb(await link.screenshot(timeout=4500)))
         posts[pid]['covers'][str(w)]=sample
+        if wiki_pair(a['src']):posts[pid]['sizePair']=wiki_pair(a['src'])
         if old.get('visual')==2 and prior_img and prior_img!=sample:
             delta=(int(prior_img[-1],16)^int(sample[-1],16)).bit_count()
             if prior_img[0]!=sample[0]:
                 report.setdefault('imageUrlChanges',[]).append([w,pid,delta])
-            if prior_img[1:-1]!=sample[1:-1] or delta>(1 if prior_img[0]!=sample[0] else 8):
+            if not same_asset(a['src'],prior_img,sample) and (prior_img[1:-1]!=sample[1:-1] or delta>(1 if prior_img[0]!=sample[0] else 8)):
                 problem('visual-change',w,pid,scope)
     else:
         main=posts[pid]['covers'].get(str(w))
@@ -1073,12 +1089,13 @@ async def scan_cards(pg,w,n,byurl,found,cloud=False):
         fingerprint='%016x'%sum((l.getpixel((j%8,j//8))>l.getpixel((j%8+1,j//8)))<<j for j in range(64))
         sample=[signature(b['src']),b['fit'],b['pos'],round(h['scale'],3),*b['sz'],fingerprint]
         posts[pid]['covers'][str(w)]=sample
+        if wiki_pair(b['src']):posts[pid]['sizePair']=wiki_pair(b['src'])
         prior_img=old.get('posts',{}).get(pid,{}).get('covers',{}).get(str(w))
         if old.get('visual')==3 and old.get('scope')==report.get('scope') and prior_img and prior_img!=sample:
             delta=(int(prior_img[-1],16)^int(sample[-1],16)).bit_count()
             if prior_img[0]!=sample[0]:
                 report.setdefault('imageUrlChanges',[]).append([w,pid,delta])
-            if prior_img[1:-1]!=sample[1:-1] or delta>(1 if prior_img[0]!=sample[0] else 8):problem('visual-change',w,pid,'home')
+            if not same_asset(b['src'],prior_img,sample) and (prior_img[1:-1]!=sample[1:-1] or delta>(1 if prior_img[0]!=sample[0] else 8)):problem('visual-change',w,pid,'home')
         if os.getenv('BKC_PROOFS') and pid in ('8458896903707349061','5864651319989772759',list(current)[-1]):
             im.save(Path(os.environ['BKC_PROOFS'])/(pid+'-'+str(w)+'.jpg'),quality=89)
     check(await pg.evaluate('document.documentElement.scrollWidth<=innerWidth+1'),'overflow',w,'',n)
