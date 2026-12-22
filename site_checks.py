@@ -183,6 +183,9 @@ async def cold(browser,blog,w,post,kind,term):
     ctx=await browser.new_context(viewport={'width':w,'height':900},is_mobile=w<500,has_touch=w<500,service_workers='block')
     async def route(r):
         u=urlsplit(r.request.url)
+        if is_access_check(u):
+            pending_access()
+            return await r.abort()
         if u.hostname in ('www.beyondkclass.com','visionnomadj.github.io') or (u.hostname=='www.blogger.com' and u.path.startswith('/static/')) or r.request.resource_type in ('stylesheet','font') or (r.request.resource_type=='image' and u.hostname in ('blogger.googleusercontent.com','i.ytimg.com','img.youtube.com')):
             return await r.continue_()
         return await r.abort()
@@ -226,6 +229,7 @@ async def cold_tests(browser,blog,widths,post,phrase,problem,report):
                     row={'ok':False,'error':type(exc).__name__}
                     print('Cold test',w,kind,n+1,row['error'],flush=True)
                 samples.append(row)
+                if report.get('accessPending'):raise AccessPending()
                 if row.get('ok') and row['first']<=SLA[0] and row['finish']<=SLA[1]:break
                 if n==2 or n==1 and row.get('ok'):break
                 await asyncio.sleep(3 if row.get('ok') else [15,30][n])
@@ -236,6 +240,7 @@ async def cold_tests(browser,blog,widths,post,phrase,problem,report):
 async def audit(browser,blog,widths,current,posts,old,phrase,problem,report):
     latest=max(current.values(),key=lambda x:(x['date'],x['id']))
     await cold_tests(browser,blog,widths,latest,phrase,problem,report)
+    if report.get('accessPending'):raise AccessPending()
     by=report['readingChecks']={}
     await asyncio.gather(*(render_guard(browser,w,posts,old,problem,by) for w in widths))
     report['checks']['readers']=min(r['posts'] for r in by.values())
@@ -267,6 +272,15 @@ def sitemap(u):
     loc=[e.text for e in x.findall('.//{*}loc')]
     if x.tag.endswith('sitemapindex'):return set().union(*(sitemap(k) for k in loc))
     return set(loc)
+class AccessPending(Exception):
+    """The checking network has been asked to verify itself."""
+def is_access_check(dest):
+    return dest.hostname in ('www.google.com','google.com') and dest.path.startswith('/sorry')
+def pending_access():
+    report['accessPending']=True
+    report['checks']['articles']=len(articles)
+    report['originalsPending']=[pid for pid in current if pid not in articles]
+    problem('incomplete',0,'','network verification')
 class PublicReader:
     """Keep one HTTPS connection, honor Retry-After and never follow redirects.
     Each original still has to supply its own 200 and matching post body.
@@ -277,8 +291,10 @@ class PublicReader:
         self.pause=0
         self.errors=0
         self.last=0
+        self.challenge=False
     def read(self,url,*,static=False):
         import gzip,email.utils
+        if self.challenge:raise AccessPending()
         target=urlsplit(url)
         assert target.scheme=='https' and target.netloc==urlsplit(BLOG).netloc and (not target.query or static and target.path=='/search' and target.query in {'q=19','q=bkcNoHit298136'})
         wait=max(self.last+(4.5 if not static else 3.5),self.pause)-time.monotonic()
@@ -302,9 +318,23 @@ class PublicReader:
                 if 300<=code<400:
                     dest=urlsplit(urljoin(url,res.getheader('Location','') or ''))
                     kind='same-site' if dest.hostname==target.hostname else 'external'
-                    if dest.hostname in ('www.google.com','google.com') and dest.path.startswith('/sorry'):kind='temporary-access-check'
+                    if is_access_check(dest):kind='temporary-access-check'
                     report.setdefault('originalRedirects',[]).append(kind)
                     print('Original redirect',kind,flush=True)
+                    if kind=='temporary-access-check':
+                        # Never visit the challenge or change identity.
+                        if 'accessRecheckSeconds' not in report and time.monotonic()-started<635:
+                            # A single delayed availability check of the unchanged original,
+                            # respecting the server's requested interval. No parallel requests.
+                            self.conn.close()
+                            wait_seconds=max(75,retry)
+                            if wait_seconds<=115:
+                                self.pause=time.monotonic()+wait_seconds
+                                report['accessRecheckSeconds']=wait_seconds
+                                return self.read(url,static=static)
+                        self.challenge=True
+                        pending_access()
+                        raise AccessPending()
                 raise ValueError('HTTP '+str(code))
             if res.getheader('Content-Encoding')=='gzip':raw=gzip.decompress(raw)
             if static and target.path in ('/robots.txt','/ads.txt'):
@@ -312,6 +342,9 @@ class PublicReader:
             elif b'<!doctype html' not in raw[:500].lower() or len(raw)<8000:raise ValueError('short document')
             self.errors=0
             return raw
+        except AccessPending:
+            self.conn.close()
+            raise
         except Exception:
             self.conn.close()
             self.errors+=1
@@ -372,6 +405,7 @@ def public_tests():
         for path in checks:
             if path in documents:continue
             try:verify_file(path)
+            except AccessPending:raise
             except Exception as e:print('Static retry',path,type(e).__name__,flush=True)
     reader.conn.close()
     for path in checks:
@@ -426,6 +460,7 @@ def public_tests():
             check(all(item.get(k)==p[k] for k in ['url','title','updated']) and item.get('body')==text,'index-body',0,pid)
             posts[pid]['text']=signature(text)
             return
+        except AccessPending:raise
         except Exception as err:
             failures[pid]=[type(err).__name__,len(raw) if 'raw' in locals() else 0]
         return
@@ -587,6 +622,7 @@ async def home(pg,w,d):
     byurl={v['url']:k for k,v in current.items()}
     found=set()
     for n in range(1,1+(len(current)+9)//10):
+        if report.get('accessPending'):return
         try:
             if n==1:await goto(pg,BLOG+'/')
             else:await pg.locator('a[aria-label="Next page"]').first.click(timeout=75000)
@@ -742,6 +778,7 @@ feed_cache={}
 feed_lock=asyncio.Lock()
 async def shared_feed(route,w):
     req=route.request
+    if report.get('accessPending'):return await route.abort()
     if req.method!='GET':return await route.continue_()
     if req.is_navigation_request() and req.resource_type=='document':
         key=req.url
@@ -780,6 +817,9 @@ async def shared_feed(route,w):
                         dest=urlsplit(urljoin(key,resp.headers.get('location','')))
                         where='same-site' if dest.hostname==parsed.hostname else 'external'
                         report.setdefault('redirectChecks',[]).append([w,parsed.path[:70],resp.status,where,delay])
+                        if is_access_check(dest):
+                            pending_access()
+                            return await route.abort()
                         if resp.status in (302,303,307) and delay!=32:continue
                         return await route.abort()
                     if resp.status not in (429,503,502,504) and not (resp.status==200 and len(body)<1000):
@@ -826,6 +866,7 @@ async def device(browser,w,targets):
         except Exception as e:problem('empty-test',w,'',type(e).__name__)
         async def batch(page,items):
             for pid in items:
+                if report.get('accessPending'):return
                 await detail(page,w,pid,d)
         if len(targets)<8:
             await batch(tab,targets)
@@ -835,6 +876,7 @@ async def device(browser,w,targets):
             await asyncio.gather(batch(tab,targets[::2]),batch(second,targets[1::2]))
     try:
         await asyncio.gather(home(pg,w,d),extra())
+        if report.get('accessPending'):return
         for pid in sorted({x[2] for x in issues if x[1]==w and x[2] in current}-set(targets)):
             if len(d['details'])>=len(targets)+5:
                 problem('pending-detail',w,pid)
@@ -937,6 +979,7 @@ async def run_all():
             for k in ('title','body','topic'):
                 other=res.get(k+'Sample')
                 if main and other:check(main[0]==other[0] or (int(main[-1],16)^int(other[-1],16)).bit_count()<=8,'thumbnail-source',w,pid,k)
+    if report.get('accessPending'):raise AccessPending()
     for delay in (0,15,30):
         try:
             await asyncio.sleep(delay)
@@ -946,6 +989,8 @@ async def run_all():
             if delay==30:raise
 if __name__=='__main__':
     try:asyncio.run(asyncio.wait_for(run_all(),timeout=1050))
+    except AccessPending:
+        print('Verification required on checking network. Scan incomplete. No changes to articles.',flush=True)
     except Exception as e:
         import traceback
         traceback.print_exc(limit=4)
@@ -959,6 +1004,10 @@ if __name__=='__main__':
                     all(report['devices'][str(w)]['details'].get(pid,{}).get(k) is True for pid in report['targets'] for k in ('reader','start','topic','title','body'))
                     for w in widths)):
             problem('incomplete',0,'','coverage')
+    if report.get('accessPending'):
+        # Keep individual diagnostics. A blocked run is never actionable or successful.
+        report['interruptedChecks']=list(issues)
+        issues[:]=[['incomplete',0,'','network verification']]
     report.update(seconds=round(time.monotonic()-started,1),status='review' if issues else 'pass')
     print(report['count'],report['seconds'],len(issues),issues[:6])
     Path('result.json').write_text(json.dumps(report,separators=(',',':')),encoding='utf8')
