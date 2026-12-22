@@ -19,6 +19,7 @@ jobs:
     environment: github-pages
     permissions:
       contents: write
+      actions: read
       pages: write
       id-token: write
     steps:
@@ -35,6 +36,16 @@ jobs:
         with:
           path: public
           retention-days: 1
+      - if: steps.index.outputs.changed == 'true'
+        name: Wait for the uploaded Pages artifact to be visible
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for delay in 2 4 8 16 30; do
+            sleep "$delay"
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[] | select(.name=="github-pages" and .expired==false and .size_in_bytes>0) | .id' | grep -qE '^[0-9]+$'; then exit 0; fi
+          done
+          exit 1
       - if: steps.index.outputs.changed == 'true'
         uses: actions/deploy-pages@v4
       - if: steps.index.outputs.changed == 'true'
