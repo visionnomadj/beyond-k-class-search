@@ -2,7 +2,7 @@
 import asyncio, datetime as dt, hashlib, io, json, os, re, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.parse import urlsplit, quote, urljoin
+from urllib.parse import urlsplit, quote, urljoin, parse_qs
 from xml.etree import ElementTree as ET
 from lxml import html
 from PIL import Image
@@ -160,7 +160,7 @@ async def cold(browser,blog,w,post,kind,term):
         await ctx.route('**/*',route)
         await ctx.add_init_script(CLOCK)
         pg=await ctx.new_page()
-        await pg.goto(blog+'/search?q='+quote(term,safe=''),wait_until='commit',timeout=18000)
+        response=await pg.goto(blog+'/search?q='+quote(term,safe=''),wait_until='commit',timeout=18000)
         await pg.wait_for_function('window.bkcTime?.finish',timeout=35000)
         z=await pg.evaluate("""kind=>{
             const el=document.querySelector('#Blog1 .bkc-literal-search');
@@ -171,6 +171,10 @@ async def cold(browser,blog,w,post,kind,term):
         }""",kind)
         z['ok']=z.pop('url',None)==post['url'] and bool(z.pop('mark',None)) and not z.get('early') and 'first' in z
         z.pop('mark',None)
+        if z['ok'] and response and response.status==200 and response.url==pg.url:
+            # Retain each successful live search document for the large-batch client test.
+            headers={k:v for k,v in response.headers.items() if k.lower() not in {'content-length','content-encoding','transfer-encoding','set-cookie','connection'}}
+            templates[(w,kind)]=(200,headers,await response.body())
         return z
     finally:await ctx.close()
 
@@ -514,16 +518,28 @@ async def detail(pg,w,pid,d):
 # Reuse only identical successful, public feed responses within this run.
 # Each viewport still navigates, renders, searches and follows each link independently.
 # Cache only same-run public HTML, never credentials, redirects or failed pages.
+templates={}
 nav_locks={}
 nav_limit=asyncio.Lock()
 nav_cache={}
 feed_cache={}
 feed_lock=asyncio.Lock()
-async def shared_feed(route):
+async def shared_feed(route,w):
     req=route.request
     if req.method!='GET':return await route.continue_()
     if req.is_navigation_request() and req.resource_type=='document':
         key=req.url
+        parsed=urlsplit(key)
+        term=parse_qs(parsed.query).get('q',[''])[0]
+        # Keep the six first-visit tests, the newest article and daily individual
+        # searches on the network. For mass edits, exercise the actual input,
+        # URL, JS index, highlighting, thumbnail and navigation on the live shell.
+        if len(report['targets'])>=8 and parsed.path=='/search' and term and term!='bkcXYZ9870985q':
+            kind='title' if term in post_titles else 'body'
+            if term not in latest_terms and (w,kind) in templates:
+                status,h,raw=templates[w,kind]
+                report['batchClientSearches'][str(w)]+=1
+                return await route.fulfill(status=status,headers=h,body=raw)
         async with nav_locks.setdefault(key,asyncio.Lock()):
             if key not in nav_cache:
                 for delay in (0,12,32):
@@ -561,7 +577,7 @@ async def device(browser,w,targets):
     ctx=await browser.new_context(viewport={'width':w,'height':960 if w==1440 else 840},locale='en-US',timezone_id='Asia/Seoul',service_workers='block')
     await ctx.route(re.compile(r'https?://[^/]*(?:doubleclick\.net|googlesyndication\.com|google-analytics\.com|googletagmanager\.com)/'),lambda r:r.abort())
     await ctx.route(re.compile(r'https?://(?:www\.)?youtube(?:-nocookie)?\.com/embed/'),lambda r:r.abort())
-    await ctx.route(re.compile(r'^https://www[.]beyondkclass[.]com/'),shared_feed)
+    await ctx.route(re.compile(r'^https://www[.]beyondkclass[.]com/'),lambda route:shared_feed(route,w))
     ctx.on('requestfailed',lambda req:print('image fetch failed',w,urlsplit(req.url).hostname,req.failure,flush=True) if req.resource_type=='image' and 'visitbusan' in req.url else None)
     await ctx.add_init_script("""window.bkcPremature=false;new MutationObserver(()=>{let s=document.querySelector('.bkc-literal-search[data-status="loading"]');if(s&&/No posts matched/.test(s.innerText))window.bkcPremature=true}).observe(document,{childList:true,subtree:true});""")
     pg=await ctx.new_page()
@@ -582,7 +598,7 @@ async def device(browser,w,targets):
         async def batch(page,items):
             for pid in items:
                 await detail(page,w,pid,d)
-        if len(targets)<12:
+        if len(targets)<8:
             await batch(tab,targets)
         else:
             second=await ctx.new_page()
@@ -645,14 +661,28 @@ async def verify_repairs(browser):
             report.setdefault('recoveryTest',{})[str(w)]='pass'
         finally:await ctx.close()
 
+post_titles=set()
+latest_terms=set()
 async def run_all():
     public_tests()
+    report['batchClientSearches']={str(w):0 for w in widths}
+    post_titles.update(x['title'] for x in current.values())
+    newest=max(current.values(),key=lambda x:(x['date'],x['id']))
+    latest_terms.add(newest['title'])
+    if newest['id'] in articles:
+        latest_terms.add(phrase(newest['id']))
     previous=old.get('posts',{})
-    targets={list(current)[-1]}
+    targets={list(current)[-1],newest['id']}
     if previous:
         targets.update(k for k,v in posts.items() if previous.get(k,{}).get('stamp')!=v['stamp'] or (previous.get(k,{}).get('text') and previous[k]['text']!=v.get('text')))
         targets.update(x[2] for x in old.get('issues',[]) if x[2] in current and x[0]!='article-fetch')
     else:targets.update(list(current)[-2:])
+    if any(x[0]=='incomplete' for x in old.get('issues',[])):
+        # An unfinished run must not turn untested articles into successes.
+        for pid in old.get('targets',[]):
+            if pid not in current:continue
+            if not all(old.get('devices',{}).get(str(w),{}).get('details',{}).get(pid,{}).get(k) for w in widths for k in ('start','topic','title','body','reader')):
+                targets.add(pid)
     if len(articles)!=len(current):
         problem('incomplete',0,'','originals')
         targets.intersection_update(articles)
