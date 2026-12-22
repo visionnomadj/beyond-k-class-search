@@ -1155,12 +1155,20 @@ async def cloud_checks():
             return await r.abort()
         async with locks.setdefault(url,asyncio.Lock()):
             if url not in images:
-                try:
-                    v=await r.fetch(max_redirects=0,timeout=13000)
-                    if v.status!=200 or not v.headers.get('content-type','').startswith('image/'):
-                        return await r.abort()
-                    images[url]=(v.headers['content-type'],await v.body())
-                except Exception:return await r.abort()
+                for attempt in range(2):
+                    try:
+                        v=await r.fetch(max_redirects=0,timeout=9000)
+                        if v.status in (403,404,410,429):return await r.abort()
+                        if v.status==200 and v.headers.get('content-type','').startswith('image/'):
+                            imgdata=await v.body()
+                            if imgdata:
+                                images[url]=(v.headers['content-type'],imgdata)
+                                break
+                    except Exception:pass
+                    if not attempt:
+                        report['imageRetries']=report.get('imageRetries',0)+1
+                        await asyncio.sleep(.8)
+                if url not in images:return await r.abort()
             mime,body=images[url]
             return await r.fulfill(content_type=mime,body=body)
     permitted={x['url']:x['id'] for x in data}
