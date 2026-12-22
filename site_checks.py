@@ -254,48 +254,49 @@ def public_tests():
     except Exception:problem('index-fetch')
     failures={}
     def read(p):
-        time.sleep(1.38)
+        time.sleep(2.65)
         pid=p['id']
-        for pause,suffix in ((0,''),(5,'?m=0'),(15,'?m=1')):
-            time.sleep(pause)
-            try:
-                raw=get(p['url']+suffix)
-                d=html.fromstring(raw.decode())
-                body=d.get_element_by_id('post-body-'+pid)
-                check(d.xpath('//link[@rel="canonical"]/@href')==[p['url']],'canonical',0,pid)
-                check(not d.xpath('//meta[@http-equiv="Content-Security-Policy" and contains(@content,"script-src-elem")]'),'post-policy',0,pid)
-                ids=set(body.xpath('.//*[@id]/@id'))
-                for a in body.xpath('.//a[@href]'):
-                    ref=a.get('href').strip()
-                    h=urlsplit(urljoin(p['url'],ref))
-                    if ref.startswith('#') and len(ref)>1:check(ref[1:] in ids,'anchor',0,pid)
-                    if h.hostname in ('www.beyondkclass.com','beyondkclass.com') and re.match(r'^/\d{4}/\d\d/.*\.html$',h.path):
-                        check(BLOG+h.path in urls,'internal-link',0,pid)
-                imgs=body.xpath('.//img[@src and not(@role="presentation")]')
-                check(not any(not (x.get('alt') or '').strip() for x in imgs),'alt',0,pid)
-                remember(pid,raw,body,posts[pid])
-                if not suffix:
-                    nav_cache[p['url']]=(200,{'content-type':'text/html; charset=utf-8'},raw)
-                text=extract(body)
-                articles[pid]=text
-                item=search.get(pid,{})
-                check(all(item.get(k)==p[k] for k in ['url','title','updated']) and item.get('body')==text,'index-body',0,pid)
-                posts[pid]['text']=signature(text)
-                return
-            except Exception as err:
-                failures[pid]=[type(err).__name__,len(raw) if 'raw' in locals() else 0]
+        try:
+            raw=get(p["url"])
+            d=html.fromstring(raw.decode())
+            body=d.get_element_by_id('post-body-'+pid)
+            check(d.xpath('//link[@rel="canonical"]/@href')==[p['url']],'canonical',0,pid)
+            check(not d.xpath('//meta[@http-equiv="Content-Security-Policy" and contains(@content,"script-src-elem")]'),'post-policy',0,pid)
+            ids=set(body.xpath('.//*[@id]/@id'))
+            for a in body.xpath('.//a[@href]'):
+                ref=a.get('href').strip()
+                h=urlsplit(urljoin(p['url'],ref))
+                if ref.startswith('#') and len(ref)>1:check(ref[1:] in ids,'anchor',0,pid)
+                if h.hostname in ('www.beyondkclass.com','beyondkclass.com') and re.match(r'^/\d{4}/\d\d/.*\.html$',h.path):
+                    check(BLOG+h.path in urls,'internal-link',0,pid)
+            imgs=body.xpath('.//img[@src and not(@role="presentation")]')
+            check(not any(not (x.get('alt') or '').strip() for x in imgs),'alt',0,pid)
+            remember(pid,raw,body,posts[pid])
+            nav_cache[p['url']]=(200,{'content-type':'text/html; charset=utf-8'},raw)
+            text=extract(body)
+            articles[pid]=text
+            item=search.get(pid,{})
+            check(all(item.get(k)==p[k] for k in ['url','title','updated']) and item.get('body')==text,'index-body',0,pid)
+            posts[pid]['text']=signature(text)
+            return
+        except Exception as err:
+            failures[pid]=[type(err).__name__,len(raw) if 'raw' in locals() else 0]
         return
     urls={p['url'] for p in data}
-    with ThreadPoolExecutor(2) as pool:list(pool.map(read,data))
+    # One public article at a time. Back off on errors instead of multiplying retries.
+    for n,item in enumerate(data):
+        read(item)
+        if item['id'] not in articles and len(failures)%5==1:time.sleep(28)
+        if (n+1)%20==0:print('Article progress',n+1,len(articles),flush=True)
     retry=[p for p in data if p['id'] not in articles]
     if retry:
         print('Read retries',len(retry),list(failures.values())[:4],flush=True)
-        time.sleep(6)
-        with ThreadPoolExecutor(2) as pool:list(pool.map(read,retry))
+        time.sleep(50)
+        for item in retry:read(item)
     for p in data:
         if p['id'] not in articles:problem('article-fetch',0,p['id'],failures.get(p['id'],['unknown'])[0])
     report['checks']['articles']=len(articles)
-    # Keep the browser phase outside the request burst of the article audit.
+    # Keep the browser phase separate from the article checks.
     time.sleep(45)
     def static_get(url):
         for pause in (0,12,45):
@@ -313,8 +314,11 @@ def public_tests():
     try:
         check('Sitemap:' in static_get(BLOG+'/robots.txt').decode(),'robots')
         for path in ['/','/search/label/K-Pop','/p/privacy-policy.html','/p/start-here.html','/search?q=19','/search?q=bkcNoHit298136']:
-            time.sleep(.65)
-            r=html.fromstring(static_get(BLOG+path).decode())
+            time.sleep(2.5)
+            document=static_get(BLOG+path)
+            r=html.fromstring(document.decode())
+            if path in ['/','/search/label/K-Pop','/p/start-here.html'] and len(document)>8000:
+                nav_cache[BLOG+path]=(200,{'content-type':'text/html; charset=utf-8'},document)
             policy=r.xpath('//meta[@http-equiv="Content-Security-Policy"]/@content')
             check(any('script-src-elem' in s and 'googlesyndication' not in s for s in policy)==path.startswith('/search?'),'policy')
             if path=='/':check(len(r.xpath('//meta[@name="description"]/@content')[0])>40,'description')
@@ -389,8 +393,8 @@ async def goto(pg,u):
     r=await pg.goto(u,wait_until='domcontentloaded',timeout=22000)
     if not r or r.status>=400:raise RuntimeError('HTTP')
 async def opened(pg,l,p):
-    await l.click(timeout=75000)
-    await pg.wait_for_selector('#post-body-'+p['id'],state='attached',timeout=75000)
+    await l.click(timeout=18000)
+    await pg.wait_for_selector('#post-body-'+p['id'],state='attached',timeout=20000)
     title=await pg.title()
     canonical=await pg.locator('link[rel=canonical]').first.get_attribute('href')
     return pg.url.split('?')[0]==canonical==p['url'] and norm(title)==norm(p['title'])
@@ -403,7 +407,7 @@ def phrase(pid):
             if .31*len(text)<m.start()<.83*len(text) and s not in text[:m.start()].lower() and s not in current[pid]['title'].lower() and not any(s in b.lower() for k,b in articles.items() if k!=pid):return m[0]
     raise ValueError('No distinct phrase')
 async def listing(pg,page):
-    await pg.locator(f'.blog-posts[data-bkc-page="{page}"]').wait_for(state='attached',timeout=75000)
+    await pg.locator(f'.blog-posts[data-bkc-page="{page}"]').wait_for(state='attached',timeout=20000)
     return pg.locator(CARD)
 async def home(pg,w,d):
     byurl={v['url']:k for k,v in current.items()}
@@ -472,7 +476,7 @@ async def detail(pg,w,pid,d):
                     inp=pg.locator('form[aria-label="Search posts"] input[name=q]')
                     await inp.fill(term)
                     t=time.monotonic()
-                    await inp.press('Enter',timeout=75000)
+                    await inp.press('Enter',timeout=21000)
                     await pg.locator('.bkc-literal-search[data-status="complete"]').wait_for(timeout=75000)
                     result[kind+'Ms']=int(1000*(time.monotonic()-t))
                     result[kind+'Hash']=signature(term)
@@ -530,7 +534,14 @@ async def shared_feed(route,w):
     if req.is_navigation_request() and req.resource_type=='document':
         key=req.url
         parsed=urlsplit(key)
-        term=parse_qs(parsed.query).get('q',[''])[0]
+        query=parse_qs(parsed.query)
+        if set(query)=={'bkc-page'} and (parsed.path=='/' or parsed.path.startswith('/search/label/')):
+            # bkc-page is a client-side page number. Keep the URL and reuse only
+            # the same path's document when checking further JS pagination.
+            base=key.split('?')[0]
+            if base in nav_cache:
+                key=base
+        term=query.get('q',[''])[0]
         # Keep the six first-visit tests, the newest article and daily individual
         # searches on the network. For mass edits, exercise the actual input,
         # URL, JS index, highlighting, thumbnail and navigation on the live shell.
@@ -545,7 +556,7 @@ async def shared_feed(route,w):
                 for delay in (0,12,32):
                     await asyncio.sleep(delay)
                     async with nav_limit:
-                        await asyncio.sleep(.8)
+                        await asyncio.sleep(2.7)
                     resp=await route.fetch(max_redirects=0,timeout=18000)
                     body=await resp.body()
                     if resp.status in (200,404) and b'<!doctype html' in body[:500].lower() and len(body)>8000:
@@ -553,6 +564,8 @@ async def shared_feed(route,w):
                         nav_cache[key]=(resp.status,headers,body)
                         break
                     print('Public HTML retry check',resp.status,len(body),urlsplit(key).path[:70],flush=True)
+                    if resp.status in (301,302,303,307,308):
+                        return await route.abort()
                     if resp.status not in (429,503,502,504) and not (resp.status==200 and len(body)<1000):
                         return await route.fulfill(response=resp)
                 else:return await route.fulfill(response=resp)
