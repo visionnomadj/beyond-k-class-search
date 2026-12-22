@@ -259,6 +259,51 @@ def sitemap(u):
     loc=[e.text for e in x.findall('.//{*}loc')]
     if x.tag.endswith('sitemapindex'):return set().union(*(sitemap(k) for k in loc))
     return set(loc)
+class PublicReader:
+    """Keep one HTTPS connection, honor Retry-After and never follow redirects.
+    Each original still has to supply its own 200 and matching post body.
+    """
+    def __init__(self):
+        import http.client
+        self.conn=http.client.HTTPSConnection(urlsplit(BLOG).hostname,timeout=14)
+        self.pause=0
+        self.errors=0
+        self.last=0
+    def read(self,url):
+        import gzip,email.utils
+        target=urlsplit(url)
+        assert target.scheme=='https' and target.netloc==urlsplit(BLOG).netloc and not target.query
+        wait=max(self.last+2.8,self.pause)-time.monotonic()
+        if wait>0:
+            if time.monotonic()+wait-started>800:raise TimeoutError('originals budget exhausted')
+            time.sleep(wait)
+        self.last=time.monotonic()
+        code='transport'
+        retry=0
+        try:
+            self.conn.request('GET',target.path,headers={'Accept-Encoding':'gzip','User-Agent':'BeyondKClass-PublicCheck/1.0'})
+            res=self.conn.getresponse()
+            code=res.status
+            header=res.getheader('Retry-After','')
+            if header:
+                try:retry=int(header) if header.isdigit() else max(0,email.utils.parsedate_to_datetime(header).timestamp()-time.time())
+                except (ValueError,TypeError,OverflowError):pass
+            raw=res.read()
+            if code!=200:raise ValueError('HTTP '+str(code))
+            if res.getheader('Content-Encoding')=='gzip':raw=gzip.decompress(raw)
+            if b'<!doctype html' not in raw[:500].lower() or len(raw)<8000:raise ValueError('short document')
+            self.errors=0
+            return raw
+        except Exception:
+            self.conn.close()
+            self.errors+=1
+            delay=max(retry,min(70,12*2**min(self.errors-1,3)))
+            self.pause=time.monotonic()+delay
+            key=str(code)
+            stats=report.setdefault('articleResponses',{})
+            stats[key]=stats.get(key,0)+1
+            print('Original read deferred',code,'cooldown',round(delay),flush=True)
+            raise
 def public_tests():
     global old,current,search
     try:old=json.loads(get('https://raw.githubusercontent.com/visionnomadj/beyond-k-class-search/site-reports/result.json'))
@@ -283,11 +328,11 @@ def public_tests():
         check(len(search)==len(data)==m['count'] and set(search)==set(current),'index-count')
     except Exception:problem('index-fetch')
     failures={}
+    reader=PublicReader()
     def read(p):
-        time.sleep(2.65)
         pid=p['id']
         try:
-            raw=get(p["url"])
+            raw=reader.read(p["url"])
             d=html.fromstring(raw.decode())
             body=d.get_element_by_id('post-body-'+pid)
             check(d.xpath('//link[@rel="canonical"]/@href')==[p['url']],'canonical',0,pid)
@@ -316,18 +361,19 @@ def public_tests():
     # One public article at a time. Back off on errors instead of multiplying retries.
     for n,item in enumerate(data):
         read(item)
-        if item['id'] not in articles and len(failures)%5==1:time.sleep(28)
         if (n+1)%20==0:print('Article progress',n+1,len(articles),flush=True)
     retry=[p for p in data if p['id'] not in articles]
     if retry:
         print('Read retries',len(retry),list(failures.values())[:4],flush=True)
-        time.sleep(50)
+        time.sleep(25)
         for item in retry:read(item)
+    reader.conn.close()
+    print('Validated original documents',len(articles),'of',len(data),flush=True)
     for p in data:
         if p['id'] not in articles:problem('article-fetch',0,p['id'],failures.get(p['id'],['unknown'])[0])
     report['checks']['articles']=len(articles)
     # Keep the browser phase separate from the article checks.
-    time.sleep(45)
+    time.sleep(25)
     def static_get(url):
         for pause in (0,12,45):
             time.sleep(pause)
@@ -396,7 +442,7 @@ async def single_measure(pg,link,w,pid,scope):
           throw Error('cover animation did not settle');
         }""",timeout=4200)
         return await link.evaluate(JS)
-    await pg.evaluate("() => document.fonts.ready.then(()=>true)")
+    await pg.wait_for_function("document.fonts.status==='loaded'",timeout=12000)
     for trial in range(2):
         await pg.mouse.move(1,1)
         await link.evaluate("a=>a.scrollIntoView({block:'center',behavior:'instant'})")
@@ -516,75 +562,106 @@ async def detail(pg,w,pid,d):
     for kind in ('start','topic','title','body'):
         # Do not let an error document, aborted navigation or delayed script
         # interrupt the next independent test. Retain the visitor's real cache.
-        pg=await context.new_page()
-        pg.set_default_timeout(11000)
-        try:
-            if kind=='start':
-                await goto(pg,BLOG+'/p/start-here.html')
-                await pg.locator('#article-directory ul[aria-label]').first.wait_for(state='attached',timeout=15000)
-                section=pg.locator('#article-directory details').filter(has=pg.locator('li a[href="'+p['url']+'"]')).first
-                await section.locator('summary').click()
-                link=section.locator('li a[href="'+p['url']+'"]')
-                await link.evaluate("a=>a.scrollIntoView({block:'center',behavior:'instant'})")
-                check(await link.evaluate("""a=>{let r=a.getBoundingClientRect();return document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)?.closest('a')===a}"""),'link-center',w,pid)
-            else:
-                if kind=='topic':
-                    name=next(n for n in groups if n in p['labels'])
-                    items=[a for a in reversed(list(current.values())) if name in a['labels']]
-                    n=items.index(p)//10+1
-                    await goto(pg,BLOG+'/search/label/'+quote(name)+('?bkc-page='+str(n) if n>1 else ''))
-                    await listing(pg,n)
+        for attempt in range(2):
+            pg=await context.new_page()
+            pg.set_default_timeout(11000)
+            try:
+                if kind=='start':
+                    await goto(pg,BLOG+'/p/start-here.html')
+                    await pg.locator('#article-directory ul[aria-label]').first.wait_for(state='attached',timeout=15000)
+                    section=pg.locator('#article-directory details').filter(has=pg.locator('li a[href="'+p['url']+'"]')).first
+                    await section.locator('summary').click()
+                    link=section.locator('li a[href="'+p['url']+'"]')
+                    # Blogger may still have a transparent layout layer over the directory.
+                    # Check actionability with the real pointer, then hit-test the center too.
+                    await link.evaluate("a=>a.scrollIntoView({block:'center',behavior:'instant'})")
+                    await link.hover(timeout=9000)
+                    await link.click(trial=True,timeout=9000)
+                    centered=await link.evaluate("""async a=>{
+                      await document.fonts.ready;
+                      a.scrollIntoView({block:'center',behavior:'instant'});
+                      const end=performance.now()+4000;
+                      let good=0;
+                      while(performance.now()<end){
+                        await new Promise(requestAnimationFrame);
+                        const r=a.getBoundingClientRect();
+                        if(r.width && document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)?.closest('a')===a){
+                          if(++good>=3)return true;
+                        }else good=0;
+                      }
+                      return false;
+                    }""",timeout=14000)
+                    check(centered,'link-center',w,pid)
                 else:
-                    term=p['title'] if kind=='title' else phrase(pid)
-                    await goto(pg,BLOG+'/')
-                    inp=pg.locator('form[aria-label="Search posts"] input[name=q]')
-                    await inp.fill(term)
-                    t=time.monotonic()
-                    await inp.press('Enter',timeout=125000)
-                    await pg.locator('.bkc-literal-search[data-status="complete"]').wait_for(timeout=75000)
-                    result[kind+'Ms']=int(1000*(time.monotonic()-t))
-                    result[kind+'Hash']=signature(term)
-                    result[kind+'Rank']=await pg.locator('a.bkc-result-title').evaluate_all('(xs,u)=>xs.findIndex(a=>a.href===u)+1',p['url'])
-                    check(result[kind+'Rank']==1,'rank',w,pid,kind)
-                    card=pg.locator('article.bkc-literal-result').filter(has=pg.locator('a.bkc-result-title[href="'+p['url']+'"]')).first
-                    marks=card.locator(('a.bkc-result-title' if kind=='title' else '.bkc-search-excerpt')+' mark:visible')
-                    check(norm(term).casefold() in norm(' '.join(await marks.all_text_contents())).casefold(),'highlight',w,pid,kind)
-                    check(not await pg.evaluate('window.bkcPremature'),'early-empty',w,pid,kind)
-                link=pg.locator('a.bkc-card-cover[href="'+p['url']+'"]:visible').first
-                await measure(pg,link,w,pid,kind)
-                popular=pg.locator('#PopularPosts2 a[href="'+p['url']+'"] img').first
-                result['popular']=bool(await popular.count())
-                if result['popular']:
-                    toggle=pg.locator('button[aria-controls="bkc-site-guide"]').first
-                    mobile=not await toggle.is_visible()
-                    if mobile:
-                        await pg.evaluate("window.scrollTo({top:0,behavior:'instant'})")
-                        await pg.locator('.hamburger-menu:visible').first.click(timeout=8500)
-                    elif await toggle.get_attribute('aria-expanded')=='false':await toggle.click()
-                    await popular.wait_for(state='visible',timeout=8500)
-                    await popular.evaluate("i=>i.scrollIntoView({block:'center',behavior:'instant'})")
-                    if await popular.is_visible():
-                        await popular.hover()
-                        check(await popular.evaluate('(i,u)=>i.naturalWidth>0 && i.closest("a").href===u',p['url']),'popular',w,pid)
-                    else:problem('popular-hidden',w,pid)
-                    if mobile:await pg.locator('#bkc-site-guide .sidebar-back:visible').first.click()
-                    elif await toggle.get_attribute('aria-expanded')=='true':await toggle.click()
-                    await pg.locator('#bkc-site-guide').evaluate("e=>Promise.allSettled(e.getAnimations().map(a=>a.finished))")
-            result[kind]=await opened(pg,link,p)
-            check(result[kind],'destination',w,pid,kind)
-            if result[kind] and kind=='body':
-                root=pg.locator('#post-body-'+pid)
-                await root.evaluate(OPEN)
-                sample=await root.evaluate(MEASURE)
-                result['reader']=not sample['bad']
-                for code in sample['bad']:
-                    problem(code,0 if code in {'reader-bare','reader-sound','reader-gloss','reader-meaning'} else w,pid,'live')
-        except Exception as e:
-            problem('detail-'+kind,w,pid,type(e).__name__)
-            print(w,pid,kind,str(e).splitlines()[0][:120])
-            result[kind]=False
-        finally:
-            await pg.close()
+                    if kind=='topic':
+                        name=next(n for n in groups if n in p['labels'])
+                        items=[a for a in reversed(list(current.values())) if name in a['labels']]
+                        n=items.index(p)//10+1
+                        await goto(pg,BLOG+'/search/label/'+quote(name)+('?bkc-page='+str(n) if n>1 else ''))
+                        await listing(pg,n)
+                    else:
+                        term=p['title'] if kind=='title' else phrase(pid)
+                        await goto(pg,BLOG+'/')
+                        inp=pg.locator('form[aria-label="Search posts"] input[name=q]')
+                        await inp.fill(term)
+                        t=time.monotonic()
+                        await inp.press('Enter',timeout=125000)
+                        await pg.locator('.bkc-literal-search[data-status="complete"]').wait_for(timeout=75000)
+                        result[kind+'Ms']=int(1000*(time.monotonic()-t))
+                        result[kind+'Hash']=signature(term)
+                        result[kind+'Rank']=await pg.locator('a.bkc-result-title').evaluate_all('(xs,u)=>xs.findIndex(a=>a.href===u)+1',p['url'])
+                        check(result[kind+'Rank']==1,'rank',w,pid,kind)
+                        card=pg.locator('article.bkc-literal-result').filter(has=pg.locator('a.bkc-result-title[href="'+p['url']+'"]')).first
+                        marks=card.locator(('a.bkc-result-title' if kind=='title' else '.bkc-search-excerpt')+' mark:visible')
+                        check(norm(term).casefold() in norm(' '.join(await marks.all_text_contents())).casefold(),'highlight',w,pid,kind)
+                        check(not await pg.evaluate('window.bkcPremature'),'early-empty',w,pid,kind)
+                    link=pg.locator('a.bkc-card-cover[href="'+p['url']+'"]:visible').first
+                    await measure(pg,link,w,pid,kind)
+                    popular=pg.locator('#PopularPosts2 a[href="'+p['url']+'"] img').first
+                    result['popular']=bool(await popular.count())
+                    if result['popular']:
+                        toggle=pg.locator('button[aria-controls="bkc-site-guide"]').first
+                        mobile=not await toggle.is_visible()
+                        if mobile:
+                            await pg.wait_for_load_state('load',timeout=20000)
+                            await pg.evaluate("window.scrollTo({top:0,behavior:'instant'})")
+                            await pg.wait_for_function("scrollY<2",timeout=4500)
+                            await pg.locator('.hamburger-menu:visible').first.click(timeout=8500)
+                        elif await toggle.get_attribute('aria-expanded')=='false':await toggle.click()
+                        if mobile:
+                            await pg.locator('#bkc-site-guide:not(.sidebar-invisible)').wait_for(state='visible',timeout=10000)
+                        await popular.wait_for(state='visible',timeout=12000)
+                        await popular.evaluate("i=>i.scrollIntoView({block:'center',behavior:'instant'})")
+                        if await popular.is_visible():
+                            await popular.hover()
+                            check(await popular.evaluate('(i,u)=>i.naturalWidth>0 && i.closest("a").href===u',p['url']),'popular',w,pid)
+                        else:problem('popular-hidden',w,pid)
+                        if mobile:await pg.locator('#bkc-site-guide .sidebar-back:visible').first.click()
+                        elif await toggle.get_attribute('aria-expanded')=='true':await toggle.click()
+                        if mobile:await pg.locator('#bkc-site-guide.sidebar-invisible').wait_for(state='attached',timeout=9500)
+                        await pg.locator('#bkc-site-guide').evaluate("async e=>{await new Promise(requestAnimationFrame);await Promise.allSettled(e.getAnimations().map(a=>a.finished))}")
+                        await link.evaluate("a=>a.scrollIntoView({block:'center',behavior:'instant'})")
+                result[kind]=await opened(pg,link,p)
+                check(result[kind],'destination',w,pid,kind)
+                if result[kind] and kind=='body':
+                    root=pg.locator('#post-body-'+pid)
+                    await root.evaluate(OPEN)
+                    sample=await root.evaluate(MEASURE)
+                    result['reader']=not sample['bad']
+                    for code in sample['bad']:
+                        problem(code,0 if code in {'reader-bare','reader-sound','reader-gloss','reader-meaning'} else w,pid,'live')
+                break
+            except Exception as e:
+                desc=str(e).splitlines()[0].split(':')[0][:40] or type(e).__name__
+                print(w,pid,kind,'attempt',attempt+1,desc,flush=True)
+                if attempt==0 and ('Timeout' in type(e).__name__ or 'interrupted by another navigation' in str(e)):
+                    report.setdefault('navigationRetries',[]).append([w,pid,kind,type(e).__name__])
+                    continue
+                problem('detail-'+kind,w,pid,type(e).__name__)
+                result[kind]=False
+                break
+            finally:
+                await pg.close()
 # Reuse only identical successful, public feed responses within this run.
 # Each viewport still navigates, renders, searches and follows each link independently.
 # Cache only same-run public HTML, never credentials, redirects or failed pages.
@@ -756,6 +833,9 @@ async def run_all():
         latest_terms.add(phrase(newest['id']))
     previous=old.get('posts',{})
     targets={list(current)[-1],newest['id']}
+    # Repeat the known boundary cases even after an incomplete run loses its target list.
+    regressions={'4336510475358132196','4720192905585802034','8458896903707349061','5864651319989772759'}
+    targets.update(regressions.intersection(current))
     if previous:
         targets.update(k for k,v in posts.items() if previous.get(k,{}).get('stamp')!=v['stamp'] or (previous.get(k,{}).get('text') and previous[k]['text']!=v.get('text')))
         targets.update(x[2] for x in old.get('issues',[]) if x[2] in current and x[0]!='article-fetch')
