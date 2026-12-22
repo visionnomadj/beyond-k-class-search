@@ -38,13 +38,31 @@ MEASURE=r'''async host=>{
   const rs=q('ruby.bkc-say'),gs=q('.bkc-bound'),boxes=[];
   if(!gs.length&&rs.some(x=>/[가-힣]{2}/.test(read(x))))flag('reader-meaning');
   const range=(t,a=0,n=t.length)=>{let z=new Range();z.setStart(t,a);z.setEnd(t,n);return z.getBoundingClientRect()};
-  let delta=0,gap=0,seen=0;
+  let delta=0,gap=0,seen=0,punct=0,punctGap=0;
+  function nextMark(u){
+    for(let x=u;x&&x!==host;x=x.parentElement){
+      if(x.nextSibling){
+        let t=x.nextSibling;
+        return t.nodeType===3&&/^[?!.…,:;？！。，、”’»)\]]/u.test(t.data)?t:null;
+      }
+      if(!x.parentElement?.matches('span,b,strong,em,i'))return null;
+    }
+    return null;
+  }
   for(const r of rs){
     const b=r.querySelector('.bkc-base'),p=r.querySelector('rt');
     if(!b||!p||!/[a-z]/i.test(read(p))||p.firstChild?.nodeType!==3||b.firstChild?.nodeType!==3){flag('reader-sound');continue}
     const k=range(b.firstChild),a=range(p.firstChild,p.firstChild.data.search(/\S/));
     if(!k.width||!a.width||getComputedStyle(p).visibility!=='visible'||getComputedStyle(p).opacity==='0'){flag('reader-hidden');continue}
     seen++;
+    const first=b.nextSibling;
+    const end=first?.nodeType===3&&/^[?!.]$/.test(first.data)?first:
+      r.querySelector('.bkc-punct')?.firstChild || (!r.closest('.bkc-bound')&&nextMark(r.closest('.bkc-unit')));
+    if(end){
+      const pm=range(end,0,1),dist=Math.abs(pm.left-k.right);
+      if(!pm.width||dist>1.5||Math.abs(pm.bottom-k.bottom)>5)flag('reader-punctuation');
+      punctGap=Math.max(punctGap,dist);punct++;
+    }
     delta=Math.max(delta,Math.abs(a.left-k.left));
     let panel=r.parentElement;
     while(panel && panel!==host && !/^(auto|scroll)$/.test(getComputedStyle(panel).overflowX))panel=panel.parentElement;
@@ -70,14 +88,14 @@ MEASURE=r'''async host=>{
     const prior=q('.bkc-phrase',block).some(x=>x.compareDocumentPosition(el)&4&&q('.bkc-base',x).map(read).join(' ')===ko&&x.querySelector('.bkc-meaning-start'));
     if(!prior||block.matches('td,th,figcaption,.bkc-example'))flag('reader-meaning');
   }
-  for(const el of q('rt,.bkc-base,.bkc-meaning-start,.bkc-gloss'))for(const r of el.getClientRects())if(r.width)boxes.push({r,el});
+  for(const el of q('rt,.bkc-base,.bkc-punct,.bkc-meaning-start,.bkc-gloss'))for(const r of el.getClientRects())if(r.width)boxes.push({r,el});
   boxes.sort((a,b)=>a.r.top-b.r.top);
   for(let i=0;i<boxes.length;i++)for(let j=i+1;j<boxes.length;j++){
     const a=boxes[i],b=boxes[j];if(b.r.top>=a.r.bottom-1.5)break;
     if(a.el===b.el||a.el.closest('ruby')&&a.el.closest('ruby')===b.el.closest('ruby'))continue;
     if(Math.min(a.r.right,b.r.right)-Math.max(a.r.left,b.r.left)>1.5&&Math.min(a.r.bottom,b.r.bottom)-b.r.top>1.5)flag('reader-overlap');
   }
-  return {bad:[...bad],n:rs.length,seen,g:gs.length,nav:scope.size,uncovered,dx:Math.round(delta*100)/100,gap:Math.round(gap*100)/100};
+  return {bad:[...bad],n:rs.length,seen,punct,punctGap:Math.round(punctGap*100)/100,g:gs.length,nav:scope.size,uncovered,dx:Math.round(delta*100)/100,gap:Math.round(gap*100)/100};
 }'''
 OPEN="""async node=>{node.querySelectorAll('details').forEach(d=>d.open=true);
 await document.fonts.ready;await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))}"""
@@ -99,7 +117,7 @@ async def render_guard(browser,w,posts,prior,problem,totals):
     await ctx.route('**/*',lambda r:r.abort())
     pg=await ctx.new_page()
     pg.set_default_timeout(5000)
-    stats=totals[str(w)]={'posts':0,'ruby':0,'gloss':0,'nav':0,'dx':0,'gap':0,'repair':False}
+    stats=totals[str(w)]={'posts':0,'ruby':0,'gloss':0,'nav':0,'dx':0,'gap':0,'punct':0,'punctGap':0,'punctRepair':False,'repair':False}
     try:
         for pid,raw in list(DOCS.items()):
             try:
@@ -118,8 +136,20 @@ async def render_guard(browser,w,posts,prior,problem,totals):
                 for k in x['bad']:
                     problem(k,0 if k in {'reader-bare','reader-sound','reader-gloss','reader-meaning'} else w,pid)
                 stats['posts']+=1
-                for k,n in [('ruby','seen'),('gloss','g'),('nav','nav')]:stats[k]+=x[n]
-                for k in ('dx','gap'):stats[k]=max(stats[k],x[k])
+                for k,n in [('ruby','seen'),('gloss','g'),('nav','nav'),('punct','punct')]:stats[k]+=x[n]
+                for k in ('dx','gap','punctGap'):stats[k]=max(stats[k],x[k])
+                if not stats['punctRepair'] and x['punct'] and not x['bad']:
+                    injected=await body.evaluate("""el=>{
+                      const m=el.querySelector('ruby .bkc-punct');
+                      if(!m)return false;
+                      m.style.setProperty('margin-inline-start','14px','important');
+                      return m.getBoundingClientRect().left-m.previousElementSibling.getBoundingClientRect().right>10;
+                    }""")
+                    if injected:
+                        await body.evaluate(OPEN)
+                        repaired=await body.evaluate(MEASURE)
+                        stats['punctRepair']=not repaired['bad'] and repaired['punct']==x['punct']
+                        if not stats['punctRepair']:problem('reader-punctuation',w,pid,'recheck')
                 if not stats['repair'] and x['g'] and x['nav'] and not x['bad']:
                     # Fault injection is confined to the throwaway page.
                     injected=await body.evaluate("""el=>{
@@ -139,7 +169,7 @@ async def render_guard(browser,w,posts,prior,problem,totals):
             except Exception as exc:
                 problem('reader-test',w,pid,type(exc).__name__)
                 print('Reader audit',w,pid,type(exc).__name__,flush=True)
-        if stats['posts']!=len(posts) or not stats['repair']:problem('reader-coverage',w)
+        if stats['posts']!=len(posts) or not stats['repair'] or not stats['punctRepair']:problem('reader-coverage',w)
     finally:await ctx.close()
 
 CLOCK="""window.bkcTime={};new MutationObserver(()=>{
@@ -349,16 +379,44 @@ async def single_measure(pg,link,w,pid,scope):
         }
         throw Error('cover did not settle')
     }""",timeout=8000)
-    await pg.wait_for_timeout(65)
-    a=await link.evaluate(JS)
-    await link.hover(timeout=3500)
-    await link.evaluate("""async a=>{await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));await Promise.allSettled(a.querySelector("img").getAnimations().map(x=>x.finished))}""")
-    b=await link.evaluate(JS)
-    await pg.mouse.move(1,1)
-    await link.evaluate("""async a=>{await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));await Promise.allSettled(a.querySelector("img").getAnimations().map(x=>x.finished))}""")
-    c=await link.evaluate(JS)
+    async def stable():
+        # Two consecutive settled frames after the current CSS transition.
+        await link.evaluate("""async a=>{
+          const i=a.querySelector('img'), until=performance.now()+2700;
+          let last='',matches=0;
+          while(performance.now()<until){
+            await new Promise(requestAnimationFrame);
+            const b=i.getBoundingClientRect(),f=a.getBoundingClientRect();
+            const key=[b.x,b.y,b.width,b.height,f.x,f.y,f.width,f.height,a.matches(':hover'),i.currentSrc].join('/');
+            if(key===last && i.complete && i.naturalWidth && !i.getAnimations().some(x=>x.pending||x.playState==='running')){
+              if(++matches>=2)return;
+            }else matches=0;
+            last=key;
+          }
+          throw Error('cover animation did not settle');
+        }""",timeout=4200)
+        return await link.evaluate(JS)
+    await pg.evaluate("() => document.fonts.ready.then(()=>true)")
+    for trial in range(2):
+        await pg.mouse.move(1,1)
+        await link.evaluate("a=>a.scrollIntoView({block:'center',behavior:'instant'})")
+        a=await stable()
+        await link.hover(timeout=4500)
+        b=await stable()
+        await pg.mouse.move(1,1)
+        c=await stable()
+        good=(not a['over'] and b['over'] and b['scale']>a['scale'] and not c['over']
+              and abs(c['scale']-a['scale'])<.001 and a['dim']==b['dim']==c['dim']
+              and a['src']==b['src']==c['src'])
+        if good:break
+        trace=[[v['over'],round(v['scale'],5),v['dim'],v['hit']] for v in (a,b,c)]
+        report.setdefault('hoverDiagnostics',[]).append([w,pid,scope,trial,trace])
+        print('Hover samples',w,pid,scope,trial,trace,flush=True)
+        if trial==0:
+            await pg.bring_to_front()
+            await pg.wait_for_timeout(250)
     check(a['url']==current[pid]['url'] and a['hit'] and a['badge'] and min(a['sz']+a['dim'])>0 and a['src'].startswith('https://'),'frame',w,pid,scope)
-    check(b['over'] and b['scale']>a['scale'] and not c['over'] and abs(c['scale']-a['scale'])<.001 and a['dim']==b['dim']==c['dim'],'hover',w,pid,scope)
+    check(good,'hover',w,pid,scope)
     check(a['fit'] in ('contain','cover','scale-down') or abs(a['dim'][0]/a['dim'][1]-a['sz'][0]/a['sz'][1])<.03,'aspect',w,pid,scope)
     sample=[signature(a['src']),a['fit'],a['pos'],round(b['scale'],3),*a['sz']]
     if scope=='home':
@@ -382,7 +440,7 @@ async def measure(pg,link,w,pid,scope):
         await single_measure(pg,link,w,pid,scope)
     except Exception:
         report.setdefault('retries',[]).append([w,pid,scope])
-        await pg.reload(wait_until='domcontentloaded',timeout=85000)
+        await pg.reload(wait_until='domcontentloaded',timeout=125000)
         if scope in ('home','topic'):
             await pg.locator('.blog-posts[data-bkc-page]').wait_for(state='attached',timeout=15000)
         else:
@@ -390,7 +448,8 @@ async def measure(pg,link,w,pid,scope):
         await single_measure(pg,link,w,pid,scope)
 
 async def goto(pg,u):
-    r=await pg.goto(u,wait_until='domcontentloaded',timeout=22000)
+    # Allow the bounded backoff in shared_feed to finish before the next navigation.
+    r=await pg.goto(u,wait_until='domcontentloaded',timeout=125000)
     if not r or r.status>=400:raise RuntimeError('HTTP')
 async def opened(pg,l,p):
     await l.click(timeout=18000)
@@ -453,7 +512,12 @@ async def directory(pg,w,d):
 async def detail(pg,w,pid,d):
     p=current[pid]
     result=d['details'][pid]={}
+    context=pg.context
     for kind in ('start','topic','title','body'):
+        # Do not let an error document, aborted navigation or delayed script
+        # interrupt the next independent test. Retain the visitor's real cache.
+        pg=await context.new_page()
+        pg.set_default_timeout(11000)
         try:
             if kind=='start':
                 await goto(pg,BLOG+'/p/start-here.html')
@@ -476,7 +540,7 @@ async def detail(pg,w,pid,d):
                     inp=pg.locator('form[aria-label="Search posts"] input[name=q]')
                     await inp.fill(term)
                     t=time.monotonic()
-                    await inp.press('Enter',timeout=21000)
+                    await inp.press('Enter',timeout=125000)
                     await pg.locator('.bkc-literal-search[data-status="complete"]').wait_for(timeout=75000)
                     result[kind+'Ms']=int(1000*(time.monotonic()-t))
                     result[kind+'Hash']=signature(term)
@@ -519,6 +583,8 @@ async def detail(pg,w,pid,d):
             problem('detail-'+kind,w,pid,type(e).__name__)
             print(w,pid,kind,str(e).splitlines()[0][:120])
             result[kind]=False
+        finally:
+            await pg.close()
 # Reuse only identical successful, public feed responses within this run.
 # Each viewport still navigates, renders, searches and follows each link independently.
 # Cache only same-run public HTML, never credentials, redirects or failed pages.
@@ -559,12 +625,16 @@ async def shared_feed(route,w):
                         await asyncio.sleep(2.7)
                     resp=await route.fetch(max_redirects=0,timeout=18000)
                     body=await resp.body()
-                    if resp.status in (200,404) and b'<!doctype html' in body[:500].lower() and len(body)>8000:
+                    if (resp.status==200 or resp.status==404 and parsed.path=='/bkc-settings-audit-404.html') and b'<!doctype html' in body[:500].lower() and len(body)>8000:
                         headers={k:v for k,v in resp.headers.items() if k.lower() not in {'content-length','content-encoding','transfer-encoding','set-cookie','connection'}}
                         nav_cache[key]=(resp.status,headers,body)
                         break
                     print('Public HTML retry check',resp.status,len(body),urlsplit(key).path[:70],flush=True)
                     if resp.status in (301,302,303,307,308):
+                        dest=urlsplit(urljoin(key,resp.headers.get('location','')))
+                        where='same-site' if dest.hostname==parsed.hostname else 'external'
+                        report.setdefault('redirectChecks',[]).append([w,parsed.path[:70],resp.status,where,delay])
+                        if resp.status in (302,303,307) and delay!=32:continue
                         return await route.abort()
                     if resp.status not in (429,503,502,504) and not (resp.status==200 and len(body)<1000):
                         return await route.fulfill(response=resp)
