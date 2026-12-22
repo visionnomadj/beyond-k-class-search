@@ -67,9 +67,9 @@ def read_post(p):
             problems.append(str(error))
     raise ValueError(f"Could not verify {p['url']}: {problems}")
 
-def prior(h):
+def prior(h,prefix=''):
     require(re.fullmatch('[a-f0-9]{64}',h),'Invalid shard')
-    data=get(PAGES+h+'.bin')
+    data=get(PAGES+prefix+h+'.bin')
     require(digest(data)==h,'Checksum mismatch')
     return json.loads(gzip.decompress(data))
 
@@ -96,6 +96,7 @@ def build(posts,old,reader=read_post,load=prior):
         data=gzip.compress(encode(full[first:first+50]),compresslevel=6,mtime=0)
         h=digest(data)
         (OUT/(h+'.bin')).write_bytes(data)
+        (OUT/('backup-'+h+'.bin')).write_bytes(data)
         manifest['parts'].append(h)
     (OUT/'manifest.json').write_bytes(encode(manifest))
     (OUT/'index.html').write_text('<!doctype html><html lang="en"><meta name="robots" content="noindex"><title>Beyond K Class</title><a href="https://www.beyondkclass.com/">Search Beyond K Class</a></html>',encoding='utf8')
@@ -113,15 +114,41 @@ def plan(posts,old,report):
     state=dict(run=prev.get('run',''),covers=keep)
     if report.get('schema')!=2 or report.get('status')!='review' or not re.fullmatch('[0-9]{6,20}',run) or (str(state['run']).isdigit() and int(run)<=int(state['run'])):
         return state,False
-    if report.get('count')!=len(posts) or report.get('checks',{}).get('articles')!=len(posts):return state,False
+    if not posts or report.get('count')!=len(posts):return state,False
+    if report.get('scope')=='catalog-and-covers':
+        if report.get('visual')!=3 or report.get('checks',{}).get('sitemap')!=len(posts):return state,False
+        if set(report.get('posts',{}))!=set(known):return state,False
+        if any(report['posts'][p['id']].get('stamp')!=digest(json.dumps(p,sort_keys=True).encode())[:20] for p in posts):return state,False
+    elif report.get('checks',{}).get('articles')!=len(posts):return state,False
     if any(report.get('posts',{}).get(p['id'],{}).get('path')!=p['url'][len(BLOG):] for p in posts):return state,False
     codes={row[0] for row in report['issues']}
-    if codes & {'incomplete','feed-changed','article-fetch'} or not codes & (covers|relevant|layout):return state,False
+    if codes & {'incomplete','feed-changed','article-fetch','removed','sitemap','sitemap-fetch'} or not codes & (covers|relevant|layout):return state,False
     for code,_,pid,_ in report['issues']:
         if code in {'thumbnail-source','home','frame'} and pid in known:
             keep[pid]=known[pid]['updated']
     state.update(run=run)
     return state,True
+
+def inventory(posts,old):
+    # Test both copies. A single broken mirror must also be rebuilt.
+    parts=old.get('parts',[])
+    def pair(h):
+        data=None
+        intact=True
+        for prefix in ('','backup-'):
+            try:
+                rows=prior(h,prefix)
+                require(isinstance(rows,list) and all(isinstance(x,dict) and isinstance(x.get('body'),str) and x['body'].strip() and x.get('id') for x in rows),'bad rows')
+                data=rows
+            except Exception:intact=False
+        return h,data or [],intact
+    with ThreadPoolExecutor(3) as pool:
+        pairs=list(pool.map(pair,parts))
+    cache={h:rows for h,rows,_ in pairs}
+    rows=[x for h,part,_ in pairs for x in part]
+    ok=(old.get('count')==len(posts)==len(rows) and all(valid for _,_,valid in pairs) and
+        all(all(r.get(k)==v for k,v in p.items()) for r,p in zip(rows,posts)))
+    return cache,ok
 
 def main():
     posts=feed()
@@ -133,22 +160,31 @@ def main():
         state,heal=plan(posts,old,report)
     except Exception:
         state,heal=plan(posts,old,{})
+    require(posts,'No public articles returned')
+    cache,intact=inventory(posts,old)
     if os.getenv('GITHUB_EVENT_NAME')=='schedule' and old.get('version')==version and not heal:
         try:
-            if json.loads(get(PAGES+'manifest.json'))==old:
+            if intact and json.loads(get(PAGES+'manifest.json'))==old:
                 print('No changes across',len(posts),'published posts.')
                 return
         except Exception:pass
         heal=True
+        # A failed download can interrupt the cloud scan before it records a code.
+        if (report.get('scope')=='catalog-and-covers' and report.get('status')=='review' and
+            report.get('count')==len(posts) and re.fullmatch('[0-9]{6,20}',str(report.get('run',''))) and
+            int(report['run'])>int(state['run'] or '0') and
+            all(report.get('posts',{}).get(p['id'],{}).get('stamp')==digest(json.dumps(p,sort_keys=True).encode())[:20] for p in posts)):
+            state['run']=str(report['run'])
     # Only re-read affected posts when verified shards are still intact.
     # Missing files and invalid hashes already force the corresponding reads.
     bad=set()
     if heal and state['run'] and state['run']==str(report.get('run')):
         bad={pid for code,_,pid,_ in report['issues'] if code=='index-body'}
     def verified(h):
-        return [row for row in prior(h) if row['id'] not in bad]
+        return [row for row in cache.get(h,[]) if row['id'] not in bad]
     manifest=build(posts,old,load=verified)
     manifest['recovery']=state
+    require(sum(len(json.loads(gzip.decompress((OUT/(h+'.bin')).read_bytes()))) for h in manifest['parts'])==len(posts),'output count')
     (OUT/'manifest.json').write_bytes(encode(manifest))
     if heal:
         print('Automatic recovery, source run',state['run'])
@@ -163,4 +199,3 @@ def main():
 
 if __name__=='__main__':
     main()
-
