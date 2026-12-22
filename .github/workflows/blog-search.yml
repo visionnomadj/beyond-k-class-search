@@ -62,7 +62,7 @@ jobs:
               time.sleep(pause)
               try:
                   m=json.load(open('next.json'))
-                  if json.loads(get(PAGES+'manifest.json')) == m and all(prior(h)==prior(h,'backup-') if 'prefix' in prior.__code__.co_varnames else bool(prior(h)) for h in m['parts']):break
+                  if json.loads(get(PAGES+'manifest.json')) == m and all(prior(h)==prior(h,'backup-') for h in m['parts']):break
               except Exception:pass
           else:raise SystemExit("Public deployment not yet visible")
           PY
@@ -81,21 +81,28 @@ jobs:
               time.sleep(25)
           PY
           python site_checks.py --covers
+          if python -c "import json,sys; r=json.load(open('result.json'));sys.exit(0 if r['status']=='review' and any(i[0] in ('home','frame','incomplete','coverage','index-fetch') for i in r['issues']) else 1)"; then
+            mv result.json first-pass.json
+            sleep 8
+            python site_checks.py --covers
+          fi
           python - <<'PY'
           import json
           r=json.load(open('result.json'))
           m=json.load(open('next.json'))
-          proof=dict(at=r['at'],run=r['run'],source=m['recovery']['run'],fixtures=r.get('recoveryTest',{}),status=r['status'],count=r['count'],issues=r['issues'],widths={w:d.get('covers',0) for w,d in r['devices'].items()})
-          proof.update(seconds=r['seconds'],checks=r['checks'],tested=r.get('targets',[]),links={w:[k for k,v in d.get('details',{}).items() if all(v.get(f) for f in ('start','topic','title','body'))] for w,d in r['devices'].items()})
-          proof.update(r)
+          proof=dict(r,source=m['recovery']['run'])
+          from pathlib import Path
+          if Path('first-pass.json').exists():proof['firstIssues']=json.load(open('first-pass.json'))['issues']
           with open('last-recovery.json','w') as f:json.dump(proof,f)
           PY
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add -- last-recovery.json
-          git commit -m 'Record post-repair browser checks'
+          # Store evidence on the current branch tip, only for the exact catalog verified.
           git fetch --depth=100 origin main
-          git merge-base --is-ancestor "$(git rev-parse HEAD^)" FETCH_HEAD
-          git rebase FETCH_HEAD
-          git push origin HEAD:main
+          git merge-base --is-ancestor HEAD FETCH_HEAD
+          proofdir="$RUNNER_TEMP/verified-$GITHUB_RUN_ID"
+          git worktree add --detach "$proofdir" FETCH_HEAD
+          cmp next.json "$proofdir/published.json"
+          cp last-recovery.json "$proofdir/last-recovery.json"
+          git -C "$proofdir" add -- last-recovery.json
+          git -C "$proofdir" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Record post-repair browser checks'
+          git -C "$proofdir" push origin HEAD:main
           python -c "import json; assert json.load(open('result.json'))['status']=='pass'"
