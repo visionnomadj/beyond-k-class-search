@@ -9,6 +9,197 @@ from PIL import Image
 from playwright.async_api import async_playwright
 from build import BLOG, PAGES, feed, get, prior, extract
 
+DOCS={}
+SLA=(3500,8000)
+MEASURE=r'''async host=>{
+  const q=(s,e=host)=>Array.from(e.querySelectorAll(s));
+  const bad=new Set(),flag=k=>bad.add(k),read=s=>s.textContent.trim();
+  const raw=q('.bkc-gloss').filter(x=>!x.closest('.bkc-bound')).length;
+  if(host.dataset.bkcPairs!=='4')flag('reader-version');
+  const scope=new Set(q('[data-bkc-nav-plain]'));
+  for(const h of q('strong,summary,h2,h3')){
+    const copy=h.cloneNode(true);q('rt',copy).forEach(x=>x.remove());
+    if(!/^(?:🔗|🌿|📌|📚)?\s*(Related Posts|Recommended Reading|Sources)(?:\s*\/.*)?$/i.test(read(copy))&&!/(함께\s*보면\s*좋은\s*글|참고\s*출처)$/.test(read(copy)))continue;
+    if(!h.closest('[data-bkc-nav-plain]'))flag('reader-nav');
+    if(h.matches('h2,h3')){
+      scope.add(h);
+      for(let el=h.nextElementSibling;el&&!el.matches('h1,h2,h3,hr');el=el.nextElementSibling)scope.add(el)
+    }else if(h.parentElement!==host&&!h.parentElement.querySelector('h1,h2,h3'))scope.add(h.parentElement);
+  }
+  if([...scope].some(x=>x.querySelector('rt,rp')))flag('reader-nav');
+  const walk=document.createTreeWalker(host,NodeFilter.SHOW_TEXT);
+  let t,uncovered=0;
+  while(t=walk.nextNode()){
+    if(!/[가-힣ㄱ-ㆎ]/.test(t.data)||t.parentElement.closest('ruby,[data-bkc-nav-plain],script,style,iframe,audio,video,svg,template,noscript,[hidden],[aria-hidden=true]'))continue;
+    uncovered++;
+  }
+  if(uncovered)flag('reader-bare');
+  if(raw)flag('reader-unbound');
+  const rs=q('ruby.bkc-say'),gs=q('.bkc-bound'),boxes=[];
+  if(!gs.length&&rs.some(x=>/[가-힣]{2}/.test(read(x))))flag('reader-meaning');
+  const range=(t,a=0,n=t.length)=>{let z=new Range();z.setStart(t,a);z.setEnd(t,n);return z.getBoundingClientRect()};
+  let delta=0,gap=0,seen=0;
+  for(const r of rs){
+    const b=r.querySelector('.bkc-base'),p=r.querySelector('rt');
+    if(!b||!p||!/[a-z]/i.test(read(p))||p.firstChild?.nodeType!==3||b.firstChild?.nodeType!==3){flag('reader-sound');continue}
+    const k=range(b.firstChild),a=range(p.firstChild,p.firstChild.data.search(/\S/));
+    if(!k.width||!a.width||getComputedStyle(p).visibility!=='visible'||getComputedStyle(p).opacity==='0'){flag('reader-hidden');continue}
+    seen++;
+    delta=Math.max(delta,Math.abs(a.left-k.left));
+    let panel=r.parentElement;
+    while(panel && panel!==host && !/^(auto|scroll)$/.test(getComputedStyle(panel).overflowX))panel=panel.parentElement;
+    const limit=panel&&panel!==host?panel.getBoundingClientRect().left+panel.scrollWidth:innerWidth;
+    if(delta>1||a.top>=k.top||a.left< -1||a.right>limit+2)flag('reader-align');
+
+  }
+  for(const row of gs){
+    const g=row.querySelector('.bkc-meaning-start'),b=row.querySelector('.bkc-base');
+    if(!g||!b||!/^\(\S/.test(g.textContent)||!g.firstChild){flag('reader-gloss');continue}
+    const copy=row.cloneNode(true);q('rt',copy).forEach(t=>t.remove());
+    if(!read(copy).endsWith(')')||(!/[a-z0-9]/i.test(read(copy).split('(').slice(1).join('')) && !(read(copy)==='한(恨)'&&/sorrow|resentment/i.test(row.closest('p,div')?.textContent||''))))flag('reader-gloss');
+    const p=range(g.firstChild,0,1),last=g.previousSibling;
+    const k=last?.nodeType===3&&/^[?!.]$/.test(last.data)?range(last):range(b.firstChild);
+    if(!k.width||!p.width||Math.abs(p.bottom-k.bottom)>5||Math.abs(k.right-p.left)>1.5)flag('reader-gap');
+    gap=Math.max(gap,Math.abs(k.right-p.left));
+  }
+  for(const el of q('.bkc-phrase,.bkc-example')){
+    if(el.closest('[data-bkc-nav-plain]')||el.matches('.bkc-example')&&el.querySelector('.bkc-phrase'))continue;
+    const ko=q('.bkc-base',el).map(read).join(' ');
+    if(!ko||!/[가-힣]{2}/.test(ko)||el.querySelector('.bkc-meaning-start'))continue;
+    const block=el.closest('p,td,th,li,figcaption,.bkc-example')||el;
+    const prior=q('.bkc-phrase',block).some(x=>x.compareDocumentPosition(el)&4&&q('.bkc-base',x).map(read).join(' ')===ko&&x.querySelector('.bkc-meaning-start'));
+    if(!prior||block.matches('td,th,figcaption,.bkc-example'))flag('reader-meaning');
+  }
+  for(const el of q('rt,.bkc-base,.bkc-meaning-start,.bkc-gloss'))for(const r of el.getClientRects())if(r.width)boxes.push({r,el});
+  boxes.sort((a,b)=>a.r.top-b.r.top);
+  for(let i=0;i<boxes.length;i++)for(let j=i+1;j<boxes.length;j++){
+    const a=boxes[i],b=boxes[j];if(b.r.top>=a.r.bottom-1.5)break;
+    if(a.el===b.el||a.el.closest('ruby')&&a.el.closest('ruby')===b.el.closest('ruby'))continue;
+    if(Math.min(a.r.right,b.r.right)-Math.max(a.r.left,b.r.left)>1.5&&Math.min(a.r.bottom,b.r.bottom)-b.r.top>1.5)flag('reader-overlap');
+  }
+  return {bad:[...bad],n:rs.length,seen,g:gs.length,nav:scope.size,uncovered,dx:Math.round(delta*100)/100,gap:Math.round(gap*100)/100};
+}'''
+OPEN="""async node=>{node.querySelectorAll('details').forEach(d=>d.open=true);
+await document.fonts.ready;await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))}"""
+def remember(pid,raw,body,record):
+    # Already checked for canonical URL in site_checks. Reuse this response at three widths.
+    DOCS[pid]=raw
+    letters=''.join(re.findall('[가-힣ㄱ-ㆎ]',body.text_content()))
+    record['reader']={'ko':hashlib.sha256(letters.encode()).hexdigest()[:24],
+        'ruby':len(body.xpath('.//ruby[@class="bkc-say"]')),
+        'gloss':len(body.xpath('.//span[@class="bkc-gloss"]'))}
+def original_issues(pid,old,item):
+    now=item['reader']
+    prev=old.get('posts',{}).get(pid,{}).get('reader',{})
+    if prev.get('ko')==now['ko'] and now['gloss']<prev.get('gloss',0):return True
+    return False
+async def render_guard(browser,w,posts,prior,problem,totals):
+    ctx=await browser.new_context(viewport={'width':w,'height':900},is_mobile=w<500,has_touch=w<500,service_workers='block')
+    # Replay this run's exact published document. No third-party scripts or downloads.
+    await ctx.route('**/*',lambda r:r.abort())
+    pg=await ctx.new_page()
+    pg.set_default_timeout(5000)
+    stats=totals[str(w)]={'posts':0,'ruby':0,'gloss':0,'nav':0,'dx':0,'gap':0,'repair':False}
+    try:
+        for pid,raw in list(DOCS.items()):
+            try:
+                data=raw.decode()
+                doc=re.sub(r'<script\b(?![^>]*\bid=["\x27]bkc-reader-pairs["\x27])[^>]*>[\s\S]*?</script>|<link\b[^>]*>|<iframe\b[^>]*>[\s\S]*?</iframe>','',data,flags=re.I)
+                # A fresh document removes the old observers and avoids cross-post state.
+                await pg.set_content(doc,wait_until='domcontentloaded')
+                body=pg.locator('#post-body-'+pid)
+                await body.evaluate(OPEN)
+                x=await body.evaluate(MEASURE)
+                if x['bad']:
+                    await body.evaluate(OPEN)
+                    x=await body.evaluate(MEASURE)
+                if w==1440 and original_issues(pid,prior,posts[pid]):problem('reader-meaning',0,pid,'fewer glosses for same Korean')
+                if x['g']!=posts[pid]['reader']['gloss']:problem('reader-unbound',w,pid)
+                for k in x['bad']:
+                    problem(k,0 if k in {'reader-bare','reader-sound','reader-gloss','reader-meaning'} else w,pid)
+                stats['posts']+=1
+                for k,n in [('ruby','seen'),('gloss','g'),('nav','nav')]:stats[k]+=x[n]
+                for k in ('dx','gap'):stats[k]=max(stats[k],x[k])
+                if not stats['repair'] and x['g'] and x['nav'] and not x['bad']:
+                    # Fault injection is confined to the throwaway page.
+                    injected=await body.evaluate("""el=>{
+                      const u=el.querySelector('.bkc-bound ruby.bkc-say'),s=el.querySelector('[data-bkc-nav-plain]');
+                      if(!u||!s)return false;
+                      const b=u.querySelector('.bkc-base'),g=u.querySelector('.bkc-meaning-start');
+                      b.style.setProperty('transform','translateX(17px)','important');
+                      g.style.setProperty('margin-inline-start','13px','important');
+                      s.append(document.createElement('rt'));
+                      return !!s.querySelector('rt') && b.getBoundingClientRect().left-u.getBoundingClientRect().left>10;
+                    }""")
+                    if injected:
+                        await body.evaluate(OPEN)
+                        repaired=await body.evaluate(MEASURE)
+                        stats['repair']=not repaired['bad']
+                        if not stats['repair']:problem('reader-recheck',w,pid)
+            except Exception as exc:
+                problem('reader-test',w,pid,type(exc).__name__)
+                print('Reader audit',w,pid,type(exc).__name__,flush=True)
+        if stats['posts']!=len(posts) or not stats['repair']:problem('reader-coverage',w)
+    finally:await ctx.close()
+
+CLOCK="""window.bkcTime={};new MutationObserver(()=>{
+ const el=document.querySelector('#Blog1 .bkc-literal-search');if(!el)return;
+ if(el.dataset.status==='loading'&&/No posts matched/.test(el.innerText))bkcTime.early=true;
+ const a=el.querySelector('a.bkc-result-title');
+ if(a&&a.getBoundingClientRect().width&&!bkcTime.first)bkcTime.first=Math.round(performance.now());
+ if(el.dataset.status==='complete'&&!bkcTime.finish)bkcTime.finish=Math.round(performance.now());
+}).observe(document,{childList:true,subtree:true,attributes:true,attributeFilter:['data-status']});"""
+async def cold(browser,blog,w,post,kind,term):
+    ctx=await browser.new_context(viewport={'width':w,'height':900},is_mobile=w<500,has_touch=w<500,service_workers='block')
+    async def route(r):
+        u=urlsplit(r.request.url)
+        if u.hostname in ('www.beyondkclass.com','visionnomadj.github.io') or (u.hostname=='www.blogger.com' and u.path.startswith('/static/')) or r.request.resource_type in ('stylesheet','font') or (r.request.resource_type=='image' and u.hostname in ('blogger.googleusercontent.com','i.ytimg.com','img.youtube.com')):
+            return await r.continue_()
+        return await r.abort()
+    try:
+        await ctx.route('**/*',route)
+        await ctx.add_init_script(CLOCK)
+        pg=await ctx.new_page()
+        await pg.goto(blog+'/search?q='+quote(term,safe=''),wait_until='commit',timeout=18000)
+        await pg.wait_for_function('window.bkcTime?.finish',timeout=35000)
+        z=await pg.evaluate("""kind=>{
+            const el=document.querySelector('#Blog1 .bkc-literal-search');
+            const card=el.querySelector('article.bkc-literal-result');
+            const link=card?.querySelector('.bkc-result-title');
+            return {...bkcTime,url:link?.href,mark:card?.querySelector((kind==='title'?'.bkc-result-title':'.bkc-search-excerpt')+' mark')?.textContent,source:el.dataset.source,
+            fetched:performance.getEntriesByType('resource').filter(r=>r.initiatorType==='fetch'&&/[/]20[0-9]{2}[/].*html/.test(r.name)).length};
+        }""",kind)
+        z['ok']=z.pop('url',None)==post['url'] and bool(z.pop('mark',None)) and not z.get('early') and 'first' in z
+        z.pop('mark',None)
+        return z
+    finally:await ctx.close()
+
+async def cold_tests(browser,blog,widths,post,phrase,problem,report):
+    speeds=report['coldSearch']={}
+    for w in widths:
+        by=speeds[str(w)]={}
+        for kind in ('title','body'):
+            samples=by[kind]=[]
+            for n in range(2):
+                try:
+                    term=post['title'] if kind=='title' else phrase(post['id'])
+                    row=await cold(browser,blog,w,post,kind,term)
+                except Exception as exc:row={'ok':False,'error':type(exc).__name__}
+                samples.append(row)
+                if row.get('ok') and row['first']<=SLA[0] and row['finish']<=SLA[1]:break
+                if n==0:await asyncio.sleep(3)
+            else:problem('search-delay' if row.get('ok') else 'cold-search',w,post['id'],kind)
+    print('Cold searches',speeds,flush=True)
+
+async def audit(browser,blog,widths,current,posts,old,phrase,problem,report):
+    latest=max(current.values(),key=lambda x:(x['date'],x['id']))
+    await cold_tests(browser,blog,widths,latest,phrase,problem,report)
+    by=report['readingChecks']={}
+    await asyncio.gather(*(render_guard(browser,w,posts,old,problem,by) for w in widths))
+    report['checks']['readers']=min(r['posts'] for r in by.values())
+    report['checks']['cold']=sum(len(v) for v in report['coldSearch'].values())
+    print('Reading checks',by,flush=True)
+
 started=time.monotonic()
 widths=(1440,393,360)
 today=lambda:dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).isoformat(timespec='seconds')
@@ -61,7 +252,7 @@ def public_tests():
     def read(p):
         time.sleep(1.38)
         pid=p['id']
-        for pause,suffix in ((0,'?m=0'),(5,''),(15,'?m=1')):
+        for pause,suffix in ((0,''),(5,'?m=0'),(15,'?m=1')):
             time.sleep(pause)
             try:
                 raw=get(p['url']+suffix)
@@ -78,6 +269,9 @@ def public_tests():
                         check(BLOG+h.path in urls,'internal-link',0,pid)
                 imgs=body.xpath('.//img[@src and not(@role="presentation")]')
                 check(not any(not (x.get('alt') or '').strip() for x in imgs),'alt',0,pid)
+                remember(pid,raw,body,posts[pid])
+                if not suffix:
+                    nav_cache[p['url']]=(200,{'content-type':'text/html; charset=utf-8'},raw)
                 text=extract(body)
                 articles[pid]=text
                 item=search.get(pid,{})
@@ -306,6 +500,13 @@ async def detail(pg,w,pid,d):
                     await pg.locator('#bkc-site-guide').evaluate("e=>Promise.allSettled(e.getAnimations().map(a=>a.finished))")
             result[kind]=await opened(pg,link,p)
             check(result[kind],'destination',w,pid,kind)
+            if result[kind] and kind=='body':
+                root=pg.locator('#post-body-'+pid)
+                await root.evaluate(OPEN)
+                sample=await root.evaluate(MEASURE)
+                result['reader']=not sample['bad']
+                for code in sample['bad']:
+                    problem(code,0 if code in {'reader-bare','reader-sound','reader-gloss','reader-meaning'} else w,pid,'live')
         except Exception as e:
             problem('detail-'+kind,w,pid,type(e).__name__)
             print(w,pid,kind,str(e).splitlines()[0][:120])
@@ -328,8 +529,8 @@ async def shared_feed(route):
                 for delay in (0,12,32):
                     await asyncio.sleep(delay)
                     async with nav_limit:
-                        await asyncio.sleep(.6)
-                        resp=await route.fetch(max_redirects=0,timeout=18000)
+                        await asyncio.sleep(.8)
+                    resp=await route.fetch(max_redirects=0,timeout=18000)
                     body=await resp.body()
                     if resp.status in (200,404) and b'<!doctype html' in body[:500].lower() and len(body)>8000:
                         headers={k:v for k,v in resp.headers.items() if k.lower() not in {'content-length','content-encoding','transfer-encoding','set-cookie','connection'}}
@@ -378,7 +579,15 @@ async def device(browser,w,targets):
             await tab.locator('.bkc-literal-search[data-status="complete"]').wait_for(timeout=75000)
             check('No posts matched' in await tab.locator('.bkc-literal-status').inner_text() and not await tab.evaluate("window.bkcPremature"),'empty',w)
         except Exception as e:problem('empty-test',w,'',type(e).__name__)
-        for pid in targets:await detail(tab,w,pid,d)
+        async def batch(page,items):
+            for pid in items:
+                await detail(page,w,pid,d)
+        if len(targets)<12:
+            await batch(tab,targets)
+        else:
+            second=await ctx.new_page()
+            second.set_default_timeout(7500)
+            await asyncio.gather(batch(tab,targets[::2]),batch(second,targets[1::2]))
     try:
         await asyncio.gather(home(pg,w,d),extra())
         for pid in sorted({x[2] for x in issues if x[1]==w and x[2] in current}-set(targets)):
@@ -451,6 +660,7 @@ async def run_all():
     print('article checks complete',len(articles),'detailed checks',len(targets),flush=True)
     async with async_playwright() as pw:
         browser=await pw.chromium.launch()
+        await audit(browser,BLOG,widths,current,posts,old,phrase,problem,report)
         await asyncio.gather(*(device(browser,w,sorted(targets)) for w in widths))
         try:await verify_repairs(browser)
         except Exception as err:
@@ -472,7 +682,7 @@ async def run_all():
         except Exception:
             if delay==30:raise
 if __name__=='__main__':
-    try:asyncio.run(asyncio.wait_for(run_all(),timeout=790))
+    try:asyncio.run(asyncio.wait_for(run_all(),timeout=1050))
     except Exception as e:
         import traceback
         traceback.print_exc(limit=4)
