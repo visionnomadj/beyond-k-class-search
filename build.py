@@ -104,7 +104,7 @@ def build(posts,old,reader=read_post,load=prior):
 def plan(posts,old,report):
     # Treat the public report as data. Never accept markup, URLs, styles or code.
     known={p['id']:p for p in posts}
-    relevant={'index-count','index-fetch','index-body','rank','highlight','detail-title','detail-body','empty','empty-test','early-empty'}
+    relevant={'search-delay','cold-search','index-count','index-fetch','index-body','rank','highlight','detail-title','detail-body','empty','empty-test','early-empty'}
     covers={'thumbnail-source','frame','home','aspect','hover','coverage','destination','unexpected-link','popular'}
     layout={'overflow','directory-overflow','listing','page-count','directory-list','link-center','directory-count'}
     run=str(report.get('run',''))
@@ -163,3 +163,4 @@ def main():
 
 if __name__=='__main__':
     main()
+
