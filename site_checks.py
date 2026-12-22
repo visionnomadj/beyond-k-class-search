@@ -191,6 +191,8 @@ async def cold(browser,blog,w,post,kind,term):
         await ctx.add_init_script(CLOCK)
         pg=await ctx.new_page()
         response=await pg.goto(blog+'/search?q='+quote(term,safe=''),wait_until='commit',timeout=18000)
+        if not response or response.status!=200 or urlsplit(response.url).hostname!=urlsplit(blog).hostname or urlsplit(response.url).path!='/search':
+            raise ConnectionError('Search page unavailable')
         await pg.wait_for_function('window.bkcTime?.finish',timeout=35000)
         z=await pg.evaluate("""kind=>{
             const el=document.querySelector('#Blog1 .bkc-literal-search');
@@ -214,15 +216,21 @@ async def cold_tests(browser,blog,widths,post,phrase,problem,report):
         by=speeds[str(w)]={}
         for kind in ('title','body'):
             samples=by[kind]=[]
-            for n in range(2):
+            # Space independent visitor sessions apart. Only time actual page loads.
+            await asyncio.sleep(4)
+            for n in range(3):
                 try:
                     term=post['title'] if kind=='title' else phrase(post['id'])
                     row=await cold(browser,blog,w,post,kind,term)
-                except Exception as exc:row={'ok':False,'error':type(exc).__name__}
+                except Exception as exc:
+                    row={'ok':False,'error':type(exc).__name__}
+                    print('Cold test',w,kind,n+1,row['error'],flush=True)
                 samples.append(row)
                 if row.get('ok') and row['first']<=SLA[0] and row['finish']<=SLA[1]:break
-                if n==0:await asyncio.sleep(3)
-            else:problem('search-delay' if row.get('ok') else 'cold-search',w,post['id'],kind)
+                if n==2 or n==1 and row.get('ok'):break
+                await asyncio.sleep(3 if row.get('ok') else [15,30][n])
+            if not (row.get('ok') and row['first']<=SLA[0] and row['finish']<=SLA[1]):
+                problem('search-delay' if row.get('ok') else 'cold-search',w,post['id'],kind)
     print('Cold searches',speeds,flush=True)
 
 async def audit(browser,blog,widths,current,posts,old,phrase,problem,report):
@@ -269,19 +277,19 @@ class PublicReader:
         self.pause=0
         self.errors=0
         self.last=0
-    def read(self,url):
+    def read(self,url,*,static=False):
         import gzip,email.utils
         target=urlsplit(url)
-        assert target.scheme=='https' and target.netloc==urlsplit(BLOG).netloc and not target.query
+        assert target.scheme=='https' and target.netloc==urlsplit(BLOG).netloc and (not target.query or static and target.path=='/search' and target.query in {'q=19','q=bkcNoHit298136'})
         wait=max(self.last+2.8,self.pause)-time.monotonic()
         if wait>0:
-            if time.monotonic()+wait-started>800:raise TimeoutError('originals budget exhausted')
+            if time.monotonic()+wait-started>(850 if static else 760):raise TimeoutError('originals budget exhausted')
             time.sleep(wait)
         self.last=time.monotonic()
         code='transport'
         retry=0
         try:
-            self.conn.request('GET',target.path,headers={'Accept-Encoding':'gzip','User-Agent':'BeyondKClass-PublicCheck/1.0'})
+            self.conn.request('GET',target.path+('?'+target.query if target.query else ''),headers={'Accept-Encoding':'gzip','User-Agent':'BeyondKClass-PublicCheck/1.0'})
             res=self.conn.getresponse()
             code=res.status
             header=res.getheader('Retry-After','')
@@ -291,7 +299,9 @@ class PublicReader:
             raw=res.read()
             if code!=200:raise ValueError('HTTP '+str(code))
             if res.getheader('Content-Encoding')=='gzip':raw=gzip.decompress(raw)
-            if b'<!doctype html' not in raw[:500].lower() or len(raw)<8000:raise ValueError('short document')
+            if static and target.path in ('/robots.txt','/ads.txt'):
+                if not raw.strip() or b'<html' in raw[:500].lower():raise ValueError('invalid document')
+            elif b'<!doctype html' not in raw[:500].lower() or len(raw)<8000:raise ValueError('short document')
             self.errors=0
             return raw
         except Exception:
@@ -300,9 +310,9 @@ class PublicReader:
             delay=max(retry,min(70,12*2**min(self.errors-1,3)))
             self.pause=time.monotonic()+delay
             key=str(code)
-            stats=report.setdefault('articleResponses',{})
+            stats=report.setdefault('staticResponses' if static else 'articleResponses',{})
             stats[key]=stats.get(key,0)+1
-            print('Original read deferred',code,'cooldown',round(delay),flush=True)
+            print('Deferred',target.path if static else 'article',code,'cooldown',round(delay),flush=True)
             raise
 def public_tests():
     global old,current,search
@@ -367,40 +377,66 @@ def public_tests():
         print('Read retries',len(retry),list(failures.values())[:4],flush=True)
         time.sleep(25)
         for item in retry:read(item)
-    reader.conn.close()
+        tail=[p for p in retry if p['id'] not in articles]
+        if 0<len(tail)<=8 and time.monotonic()-started<650:
+            time.sleep(35)
+            for item in tail:read(item)
     print('Validated original documents',len(articles),'of',len(data),flush=True)
     for p in data:
         if p['id'] not in articles:problem('article-fetch',0,p['id'],failures.get(p['id'],['unknown'])[0])
     report['checks']['articles']=len(articles)
-    # Keep the browser phase separate from the article checks.
-    time.sleep(25)
-    def static_get(url):
-        for pause in (0,12,45):
-            time.sleep(pause)
-            try:
-                raw=get(url)
-                if len(raw)>0 and (not url.endswith('.html') or len(raw)>8000):return raw
-            except Exception as e:print('Static retry',type(e).__name__,url,flush=True)
-        raise ValueError('Could not verify public document')
-    for host in (BLOG,'https://beyondkclass.com'):
-        try:
-            ad=static_get(host+'/ads.txt').decode().strip()
-            check('google.com, pub-2290085119198225, DIRECT, f08c47fec0942fa0' in ad.splitlines(),'ads-txt')
-        except Exception:problem('ads-fetch')
-    try:
-        check('Sitemap:' in static_get(BLOG+'/robots.txt').decode(),'robots')
-        for path in ['/','/search/label/K-Pop','/p/privacy-policy.html','/p/start-here.html','/search?q=19','/search?q=bkcNoHit298136']:
-            time.sleep(2.5)
-            document=static_get(BLOG+path)
+    # Continue on the same connection. Recheck deferred documents separately,
+    # so a temporary failure cannot prevent checks of all later pages.
+    documents={}
+    checks=['/robots.txt','/ads.txt','/','/search/label/K-Pop','/p/privacy-policy.html','/p/start-here.html','/search?q=19','/search?q=bkcNoHit298136']
+    def verify_file(path):
+        document=reader.read(BLOG+path,static=True)
+        if path=='/robots.txt':
+            check('Sitemap:' in document.decode(),'robots')
+        elif path=='/ads.txt':
+            check('google.com, pub-2290085119198225, DIRECT, f08c47fec0942fa0' in document.decode().strip().splitlines(),'ads-txt')
+        else:
             r=html.fromstring(document.decode())
-            if path in ['/','/search/label/K-Pop','/p/start-here.html'] and len(document)>8000:
+            if path in ['/','/search/label/K-Pop','/p/start-here.html']:
                 nav_cache[BLOG+path]=(200,{'content-type':'text/html; charset=utf-8'},document)
             policy=r.xpath('//meta[@http-equiv="Content-Security-Policy"]/@content')
-            check(any('script-src-elem' in s and 'googlesyndication' not in s for s in policy)==path.startswith('/search?'),'policy')
+            check(any('script-src-elem' in v and 'googlesyndication' not in v for v in policy)==path.startswith('/search?'),'policy')
             if path=='/':check(len(r.xpath('//meta[@name="description"]/@content')[0])>40,'description')
             if 'privacy' in path:check(all(v in r.text_content() for v in ['Google Analytics','GitHub Pages']),'privacy')
-    except Exception:problem('static-page')
-    report['checks']['static']=True
+        documents[path]=True
+    for pause in (0,20,45):
+        if len(documents)==len(checks) or time.monotonic()-started>830:break
+        time.sleep(pause)
+        for path in checks:
+            if path in documents:continue
+            try:verify_file(path)
+            except Exception as e:print('Static retry',path,type(e).__name__,flush=True)
+    reader.conn.close()
+    for path in checks:
+        if path not in documents:problem('ads-fetch' if path=='/ads.txt' else 'static-page',0,'',path)
+    # The non-www domain may serve the same ads.txt or redirect to the verified canonical URL.
+    import http.client
+    apex_ok=False
+    for pause in (0,15,35):
+        time.sleep(pause)
+        conn=http.client.HTTPSConnection('beyondkclass.com',timeout=15)
+        try:
+            conn.request('GET','/ads.txt',headers={'User-Agent':'BeyondKClass-PublicCheck/1.0'})
+            response=conn.getresponse()
+            raw=response.read()
+            if response.status==200:
+                apex_ok='google.com, pub-2290085119198225, DIRECT, f08c47fec0942fa0' in raw.decode().strip().splitlines()
+            elif response.status in (301,302,307,308):
+                apex_ok=response.getheader('Location')==BLOG+'/ads.txt' and '/ads.txt' in documents
+            if apex_ok:break
+            print('Apex ads status',response.status,flush=True)
+        except Exception as e:print('Apex ads',type(e).__name__,flush=True)
+        finally:conn.close()
+    if not apex_ok:problem('ads-fetch',0,'','apex')
+    report['checks']['static']=len(checks)==len(documents) and apex_ok
+    report['checks']['documents']=sorted(documents)
+    print('Document checks',len(documents),len(checks),apex_ok,flush=True)
+    time.sleep(22)
 
 CARD='a.bkc-card-cover:visible,a.bkc-featured-cover-frame:visible'
 JS="""a=>{
