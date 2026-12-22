@@ -281,7 +281,7 @@ class PublicReader:
         import gzip,email.utils
         target=urlsplit(url)
         assert target.scheme=='https' and target.netloc==urlsplit(BLOG).netloc and (not target.query or static and target.path=='/search' and target.query in {'q=19','q=bkcNoHit298136'})
-        wait=max(self.last+2.8,self.pause)-time.monotonic()
+        wait=max(self.last+(4.5 if not static else 3.5),self.pause)-time.monotonic()
         if wait>0:
             if time.monotonic()+wait-started>(850 if static else 760):raise TimeoutError('originals budget exhausted')
             time.sleep(wait)
@@ -297,7 +297,15 @@ class PublicReader:
                 try:retry=int(header) if header.isdigit() else max(0,email.utils.parsedate_to_datetime(header).timestamp()-time.time())
                 except (ValueError,TypeError,OverflowError):pass
             raw=res.read()
-            if code!=200:raise ValueError('HTTP '+str(code))
+            if code!=200:
+                # Never follow the redirect or record query strings, IPs or cookies.
+                if 300<=code<400:
+                    dest=urlsplit(urljoin(url,res.getheader('Location','') or ''))
+                    kind='same-site' if dest.hostname==target.hostname else 'external'
+                    if dest.hostname in ('www.google.com','google.com') and dest.path.startswith('/sorry'):kind='temporary-access-check'
+                    report.setdefault('originalRedirects',[]).append(kind)
+                    print('Original redirect',kind,flush=True)
+                raise ValueError('HTTP '+str(code))
             if res.getheader('Content-Encoding')=='gzip':raw=gzip.decompress(raw)
             if static and target.path in ('/robots.txt','/ads.txt'):
                 if not raw.strip() or b'<html' in raw[:500].lower():raise ValueError('invalid document')
@@ -339,53 +347,7 @@ def public_tests():
     except Exception:problem('index-fetch')
     failures={}
     reader=PublicReader()
-    def read(p):
-        pid=p['id']
-        try:
-            raw=reader.read(p["url"])
-            d=html.fromstring(raw.decode())
-            body=d.get_element_by_id('post-body-'+pid)
-            check(d.xpath('//link[@rel="canonical"]/@href')==[p['url']],'canonical',0,pid)
-            check(not d.xpath('//meta[@http-equiv="Content-Security-Policy" and contains(@content,"script-src-elem")]'),'post-policy',0,pid)
-            ids=set(body.xpath('.//*[@id]/@id'))
-            for a in body.xpath('.//a[@href]'):
-                ref=a.get('href').strip()
-                h=urlsplit(urljoin(p['url'],ref))
-                if ref.startswith('#') and len(ref)>1:check(ref[1:] in ids,'anchor',0,pid)
-                if h.hostname in ('www.beyondkclass.com','beyondkclass.com') and re.match(r'^/\d{4}/\d\d/.*\.html$',h.path):
-                    check(BLOG+h.path in urls,'internal-link',0,pid)
-            imgs=body.xpath('.//img[@src and not(@role="presentation")]')
-            check(not any(not (x.get('alt') or '').strip() for x in imgs),'alt',0,pid)
-            remember(pid,raw,body,posts[pid])
-            nav_cache[p['url']]=(200,{'content-type':'text/html; charset=utf-8'},raw)
-            text=extract(body)
-            articles[pid]=text
-            item=search.get(pid,{})
-            check(all(item.get(k)==p[k] for k in ['url','title','updated']) and item.get('body')==text,'index-body',0,pid)
-            posts[pid]['text']=signature(text)
-            return
-        except Exception as err:
-            failures[pid]=[type(err).__name__,len(raw) if 'raw' in locals() else 0]
-        return
-    urls={p['url'] for p in data}
-    # One public article at a time. Back off on errors instead of multiplying retries.
-    for n,item in enumerate(data):
-        read(item)
-        if (n+1)%20==0:print('Article progress',n+1,len(articles),flush=True)
-    retry=[p for p in data if p['id'] not in articles]
-    if retry:
-        print('Read retries',len(retry),list(failures.values())[:4],flush=True)
-        time.sleep(25)
-        for item in retry:read(item)
-        tail=[p for p in retry if p['id'] not in articles]
-        if 0<len(tail)<=8 and time.monotonic()-started<650:
-            time.sleep(35)
-            for item in tail:read(item)
-    print('Validated original documents',len(articles),'of',len(data),flush=True)
-    for p in data:
-        if p['id'] not in articles:problem('article-fetch',0,p['id'],failures.get(p['id'],['unknown'])[0])
-    report['checks']['articles']=len(articles)
-    # Continue on the same connection. Recheck deferred documents separately,
+    # Check site policy and public entry points before the long archive scan,
     # so a temporary failure cannot prevent checks of all later pages.
     documents={}
     checks=['/robots.txt','/ads.txt','/','/search/label/K-Pop','/p/privacy-policy.html','/p/start-here.html','/search?q=19','/search?q=bkcNoHit298136']
@@ -436,7 +398,78 @@ def public_tests():
     report['checks']['static']=len(checks)==len(documents) and apex_ok
     report['checks']['documents']=sorted(documents)
     print('Document checks',len(documents),len(checks),apex_ok,flush=True)
-    time.sleep(22)
+    time.sleep(16)
+
+    reader=PublicReader()
+    def read(p):
+        pid=p['id']
+        try:
+            raw=reader.read(p["url"])
+            d=html.fromstring(raw.decode())
+            body=d.get_element_by_id('post-body-'+pid)
+            check(d.xpath('//link[@rel="canonical"]/@href')==[p['url']],'canonical',0,pid)
+            check(not d.xpath('//meta[@http-equiv="Content-Security-Policy" and contains(@content,"script-src-elem")]'),'post-policy',0,pid)
+            ids=set(body.xpath('.//*[@id]/@id'))
+            for a in body.xpath('.//a[@href]'):
+                ref=a.get('href').strip()
+                h=urlsplit(urljoin(p['url'],ref))
+                if ref.startswith('#') and len(ref)>1:check(ref[1:] in ids,'anchor',0,pid)
+                if h.hostname in ('www.beyondkclass.com','beyondkclass.com') and re.match(r'^/\d{4}/\d\d/.*\.html$',h.path):
+                    check(BLOG+h.path in urls,'internal-link',0,pid)
+            imgs=body.xpath('.//img[@src and not(@role="presentation")]')
+            check(not any(not (x.get('alt') or '').strip() for x in imgs),'alt',0,pid)
+            remember(pid,raw,body,posts[pid])
+            nav_cache[p['url']]=(200,{'content-type':'text/html; charset=utf-8'},raw)
+            text=extract(body)
+            articles[pid]=text
+            item=search.get(pid,{})
+            check(all(item.get(k)==p[k] for k in ['url','title','updated']) and item.get('body')==text,'index-body',0,pid)
+            posts[pid]['text']=signature(text)
+            return
+        except Exception as err:
+            failures[pid]=[type(err).__name__,len(raw) if 'raw' in locals() else 0]
+        return
+    urls={p['url'] for p in data}
+    # One public article at a time. Back off on errors instead of multiplying retries.
+    # Space out the full original checks, newest first. A single upstream outage
+    # must never be recorded as defects on every unvisited post.
+    visited=set()
+    budget=False
+    def check_one(item):
+        nonlocal budget
+        if time.monotonic()-started>755 or time.monotonic()+max(0,reader.pause-time.monotonic())-started>755:
+            budget=True
+            return False
+        visited.add(item['id'])
+        read(item)
+        return True
+    for n,item in enumerate(reversed(data)):
+        if n and n%24==0:time.sleep(18)
+        if not check_one(item):break
+        if (n+1)%20==0:print('Article progress',n+1,len(articles),flush=True)
+    retry=[p for p in data if p['id'] not in articles]
+    if retry and not budget:
+        print('Read retries',len(retry),list(failures.values())[:4],flush=True)
+        time.sleep(25)
+        for item in retry:
+            if not check_one(item):break
+        tail=[p for p in retry if p['id'] not in articles]
+        if 0<len(tail)<=8 and time.monotonic()-started<650:
+            time.sleep(35)
+            for item in tail:
+                if not check_one(item):break
+    print('Validated original documents',len(articles),'of',len(data),flush=True)
+    reader.conn.close()
+    missed=[p['id'] for p in data if p['id'] not in articles]
+    if missed:
+        report['originalsPending']=missed
+        report['unvisited']=len(current)-len(visited)
+        if budget:
+            problem('incomplete',0,'','originals budget')
+        else:
+            for pid in missed:problem('article-fetch',0,pid,failures.get(pid,['unknown'])[0])
+    report['checks']['articles']=len(articles)
+    time.sleep(20)
 
 CARD='a.bkc-card-cover:visible,a.bkc-featured-cover-frame:visible'
 JS="""a=>{
@@ -882,10 +915,11 @@ async def run_all():
             if pid not in current:continue
             if not all(old.get('devices',{}).get(str(w),{}).get('details',{}).get(pid,{}).get(k) for w in widths for k in ('start','topic','title','body','reader')):
                 targets.add(pid)
-    if len(articles)!=len(current):
-        problem('incomplete',0,'','originals')
-        targets.intersection_update(articles)
     report['targets']=sorted(targets)
+    if len(articles)!=len(current):
+        # Never run searches without their inputs or publish a partial pass.
+        if not any(x[0]=='incomplete' for x in issues):problem('incomplete',0,'','originals')
+        return
     print('article checks complete',len(articles),'detailed checks',len(targets),flush=True)
     async with async_playwright() as pw:
         browser=await pw.chromium.launch()
@@ -916,6 +950,15 @@ if __name__=='__main__':
         import traceback
         traceback.print_exc(limit=4)
         problem('incomplete',0,'',type(e).__name__)
+    if not issues:
+        n=len(current)
+        proof=report['checks']
+        if not (n and proof.get('static') and proof.get('cold')==6 and all(proof.get(k)==n for k in ('articles','readers','index','sitemap')) and
+                all(report.get('recoveryTest',{}).get(str(w))=='pass' and report.get('readingChecks',{}).get(str(w),{}).get('posts')==n and
+                    all(report['devices'].get(str(w),{}).get(k)==n for k in ('seen','covers','directory')) and
+                    all(report['devices'][str(w)]['details'].get(pid,{}).get(k) is True for pid in report['targets'] for k in ('reader','start','topic','title','body'))
+                    for w in widths)):
+            problem('incomplete',0,'','coverage')
     report.update(seconds=round(time.monotonic()-started,1),status='review' if issues else 'pass')
     print(report['count'],report['seconds'],len(issues),issues[:6])
     Path('result.json').write_text(json.dumps(report,separators=(',',':')),encoding='utf8')
