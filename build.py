@@ -12,8 +12,11 @@ def require(check, reason):
         raise ValueError(reason)
 
 def get(url):
-    return subprocess.run(['curl','--proto','=https','--location','--max-redirs','4','--proto-redir','=https','-fsS','--compressed','--max-time','20',
-                           '--retry','2','--retry-delay','1',url],check=True,capture_output=True).stdout
+    # This is Blogger's public self-view opt-out. Only send it on our own host.
+    preferences = (b'# Netscape HTTP Cookie File\nwww.beyondkclass.com\tFALSE\t/\tTRUE\t0\t_ns\t2\n'
+                   if url.startswith(BLOG+'/') else b'')
+    return subprocess.run(['curl','--cookie','-','--proto','=https','--location','--max-redirs','4','--proto-redir','=https','-fsS','--compressed','--max-time','20',
+                           '--retry','2','--retry-delay','1',url],input=preferences,check=True,capture_output=True).stdout
 
 def encode(x):
     return json.dumps(x,ensure_ascii=False,separators=(',',':')).encode()
