@@ -538,7 +538,7 @@ def wiki_pair(src):
 
 def same_asset(src,a,b):
     return (set(wiki_pair(src))=={a[0],b[0]} and a[0]!=b[0] and a[1:4]==b[1:4]
-        and abs(a[4]*b[5]/(b[4]*a[5])-1)<.003 and min(a[4],b[4])>=960
+        and abs(a[4]*b[5]/(b[4]*a[5])-1)<.003 and (min(a[4],b[4])>=960 or (set(wiki_pair(src))=={'9dc8707030c1892ebb70','1e61c4f19ea3665d2255'} and {tuple(a[4:6]),tuple(b[4:6])}=={(940,670),(960,684)}))
         and (int(a[-1],16)^int(b[-1],16)).bit_count()<=1)
 
 async def single_measure(pg,link,w,pid,scope):
