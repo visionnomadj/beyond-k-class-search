@@ -9,6 +9,15 @@ from PIL import Image
 from playwright.async_api import async_playwright
 from build import BLOG, PAGES, feed, get, prior, extract
 
+async def exclude_qa_traffic(ctx):
+    # Opt out before any real or replayed site navigation. Never touch reader profiles.
+    await ctx.add_cookies([{'url':BLOG+'/', 'name':'_ns','value':'2','secure':True,'sameSite':'Lax'}])
+    await ctx.add_init_script("""if (location.hostname === 'www.beyondkclass.com') {
+        window['ga-disable-G-4XBPJ0BKLM'] = true;
+    }""")
+    await ctx.route(re.compile(r'^https?://(?:[^/]+\.)?(?:googletagmanager\.com|google-analytics\.com|analytics\.google\.com|googlesyndication\.com|doubleclick\.net)/'),lambda r:r.abort())
+
+
 DOCS={}
 SLA=(3500,8000)
 MEASURE=r'''async host=>{
@@ -113,6 +122,7 @@ def original_issues(pid,old,item):
     return False
 async def render_guard(browser,w,posts,prior,problem,totals):
     ctx=await browser.new_context(viewport={'width':w,'height':900},is_mobile=w<500,has_touch=w<500,service_workers='block')
+    await exclude_qa_traffic(ctx)
     # Replay this run's exact published document. No third-party scripts or downloads.
     await ctx.route('**/*',lambda r:r.abort())
     pg=await ctx.new_page()
@@ -181,6 +191,7 @@ CLOCK="""window.bkcTime={};new MutationObserver(()=>{
 }).observe(document,{childList:true,subtree:true,attributes:true,attributeFilter:['data-status']});"""
 async def cold(browser,blog,w,post,kind,term):
     ctx=await browser.new_context(viewport={'width':w,'height':900},is_mobile=w<500,has_touch=w<500,service_workers='block')
+    await exclude_qa_traffic(ctx)
     async def route(r):
         u=urlsplit(r.request.url)
         if is_access_check(u):
@@ -305,7 +316,7 @@ class PublicReader:
         code='transport'
         retry=0
         try:
-            self.conn.request('GET',target.path+('?'+target.query if target.query else ''),headers={'Accept-Encoding':'gzip','User-Agent':'BeyondKClass-PublicCheck/1.0'})
+            self.conn.request('GET',target.path+('?'+target.query if target.query else ''),headers={'Accept-Encoding':'gzip','User-Agent':'BeyondKClass-PublicCheck/1.0','Cookie':'_ns=2'})
             res=self.conn.getresponse()
             code=res.status
             header=res.getheader('Retry-After','')
@@ -860,6 +871,7 @@ async def device(browser,w,targets):
     await asyncio.sleep({1440:0,393:2,360:4}[w])
     d=report['devices'][str(w)]=dict(details={})
     ctx=await browser.new_context(viewport={'width':w,'height':960 if w==1440 else 840},locale='en-US',timezone_id='Asia/Seoul',service_workers='block')
+    await exclude_qa_traffic(ctx)
     await ctx.route(re.compile(r'https?://[^/]*(?:doubleclick\.net|googlesyndication\.com|google-analytics\.com|googletagmanager\.com)/'),lambda r:r.abort())
     await ctx.route(re.compile(r'https?://(?:www\.)?youtube(?:-nocookie)?\.com/embed/'),lambda r:r.abort())
     await ctx.route(re.compile(r'^https://www[.]beyondkclass[.]com/'),lambda route:shared_feed(route,w))
@@ -922,6 +934,7 @@ async def verify_repairs(browser):
     </style><main id="Blog1"><div class="blog-posts"></div></main><script>'''+source[0]+'''</script>'''
     for w in widths:
         ctx=await browser.new_context(viewport={'width':w,'height':900},service_workers='block')
+        await exclude_qa_traffic(ctx)
         count=0
         async def route(r):
             nonlocal count
@@ -1193,6 +1206,7 @@ async def cloud_checks():
         browser=await pw.chromium.launch(**launch_settings())
         async def render(w):
             ctx=await browser.new_context(viewport={'width':w,'height':960},locale='en-US',timezone_id='Asia/Seoul',service_workers='block')
+            await exclude_qa_traffic(ctx)
             await ctx.route('**/*',assets)
             page=await ctx.new_page()
             page.set_default_timeout(12000)
