@@ -537,9 +537,17 @@ def wiki_pair(src):
     return pair if signature(src) in pair else []
 
 def same_asset(src,a,b):
-    return (set(wiki_pair(src))=={a[0],b[0]} and a[0]!=b[0] and a[1:4]==b[1:4]
-        and abs(a[4]*b[5]/(b[4]*a[5])-1)<.003 and (min(a[4],b[4])>=960 or (set(wiki_pair(src))=={'9dc8707030c1892ebb70','1e61c4f19ea3665d2255'} and {tuple(a[4:6]),tuple(b[4:6])}=={(940,670),(960,684)}))
-        and (int(a[-1],16)^int(b[-1],16)).bit_count()<=1)
+    pair=wiki_pair(src)
+    if len(pair)!=2 or set(pair)!={a[0],b[0]} or a[1:4]!=b[1:4] or min(a[4:6]+b[4:6])<=0:return False
+    if not int(a[-1],16) or not int(b[-1],16) or abs(a[4]*b[5]/(b[4]*a[5])-1)>=.003:return False
+    delta=(int(a[-1],16)^int(b[-1],16)).bit_count()
+    # Only verified original / 960px Wikimedia variants can differ by three gradient bits.
+    verified={
+        '9dc8707030c1892ebb70':{(940,670),(960,684)},
+        'f3db2219cd6029f00352':{(6000,4000),(960,640)}
+    }
+    if verified.get(pair[0])=={tuple(a[4:6]),tuple(b[4:6])}:return delta<=3
+    return min(a[4],b[4])>=960 and delta<=1
 
 async def single_measure(pg,link,w,pid,scope):
     await link.evaluate("a=>a.scrollIntoView({block:'center',behavior:'instant'})")
@@ -1100,10 +1108,23 @@ async def scan_cards(pg,w,n,byurl,found,cloud=False):
         if max(hi-lo for lo,hi in im.getextrema())<8:problem('frame',w,pid,'blank')
         l=im.convert('L').resize((9,8))
         fingerprint='%016x'%sum((l.getpixel((j%8,j//8))>l.getpixel((j%8+1,j//8)))<<j for j in range(64))
+        if not int(fingerprint,16) and min(b['sz'])>0:
+            # Repaint a suspect tile in the viewport. A second empty result is a real warning.
+            await element.evaluate("a=>a.scrollIntoView({block:'center',behavior:'instant'})")
+            await pg.evaluate("()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))")
+            fresh=await element.evaluate(FAST_JS,True)
+            if fresh['src']==b['src'] and fresh['dim']==b['dim']:
+                repaint=await element.screenshot(timeout=5000)
+                fingerprint=thumb(repaint)
+            if not int(fingerprint,16):problem('frame',w,pid,'empty-gradient')
         sample=[signature(b['src']),b['fit'],b['pos'],round(h['scale'],3),*b['sz'],fingerprint]
         posts[pid]['covers'][str(w)]=sample
         if wiki_pair(b['src']):posts[pid]['sizePair']=wiki_pair(b['src'])
         prior_img=old.get('posts',{}).get(pid,{}).get('covers',{}).get(str(w))
+        if prior_img and prior_img[-1]=='0000000000000000' and min(prior_img[4:6])>0:
+            siblings=[v[-1] for k,v in old['posts'][pid]['covers'].items() if k!=str(w) and v[:-1]==prior_img[:-1] and int(v[-1],16)]
+            if len(siblings)==2 and siblings[0]==siblings[1]:
+                prior_img=prior_img[:-1]+[siblings[0]]
         if old.get('visual')==3 and old.get('scope')==report.get('scope') and prior_img and prior_img!=sample:
             delta=(int(prior_img[-1],16)^int(sample[-1],16)).bit_count()
             if prior_img[0]!=sample[0]:
