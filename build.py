@@ -153,6 +153,43 @@ def inventory(posts,old):
         all(all(r.get(k)==v for k,v in p.items()) for r,p in zip(rows,posts)))
     return cache,ok
 
+def public_edits(posts,cache,untrusted):
+    """A bulk edit can exceed the host's request limit. Accept only public text
+    changes verified for this exact feed, old article and resulting plain text.
+    A publication or another edit automatically expires this batch."""
+    path=Path('public-article-edits.json')
+    if not path.is_file() or path.stat().st_size>2_000_000:return {}
+    try:
+        patch=json.loads(path.read_bytes())
+        if patch.get('version')!=digest(encode(posts)):return {}
+        known={p['id']:p for p in posts}
+        require(set(patch['edits'])<=known.keys(),'Unknown article')
+        result={}
+        for part in cache.values():
+            for old in part:
+                pid=old['id']
+                if pid in untrusted or pid not in patch['edits']:continue
+                meta=known[pid]
+                if old['url']!=meta['url'] or old.get('updated')==meta['updated']:continue
+                edit=patch['edits'][pid]
+                if digest(old['body'].encode())!=edit['before']:continue
+                before=old['body'].split(' ')
+                out=[]
+                first=0
+                for start,end,words in edit['edits']:
+                    require(type(start)==type(end)==int and first<=start<=end<=len(before)
+                            and type(words)==list and all(type(w)==str for w in words),'Invalid text edit')
+                    out.extend(before[first:start])
+                    out.extend(words)
+                    first=end
+                out.extend(before[first:])
+                body=' '.join(out)
+                require(body.strip() and digest(body.encode())==edit['after'],'Edited article mismatch')
+                result[pid]=dict(meta,body=body)
+        return result
+    except (KeyError,ValueError,TypeError,AttributeError,UnicodeError):
+        return {}
+
 def main():
     posts=feed()
     version=digest(encode(posts))
@@ -183,8 +220,10 @@ def main():
     bad=set()
     if heal and state['run'] and state['run']==str(report.get('run')):
         bad={pid for code,_,pid,_ in report['issues'] if code=='index-body'}
+    edited=public_edits(posts,cache,bad)
+    if edited:print('Applied verified text changes to',len(edited),'published articles')
     def verified(h):
-        return [row for row in cache.get(h,[]) if row['id'] not in bad]
+        return [edited.get(row['id'],row) for row in cache.get(h,[]) if row['id'] not in bad]
     manifest=build(posts,old,load=verified)
     manifest['recovery']=state
     require(sum(len(json.loads(gzip.decompress((OUT/(h+'.bin')).read_bytes()))) for h in manifest['parts'])==len(posts),'output count')
