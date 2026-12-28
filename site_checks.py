@@ -1171,6 +1171,67 @@ def listing_source():
     import zlib,base64
     return zlib.decompress(base64.b64decode(LISTING)).decode()
 
+class CoverTransport:
+    """One request per URL for all viewport checks. Respect a host's backoff."""
+    def __init__(self):
+        self.cache={}
+        self.locks={}
+        self.failed=set()
+        self.media_lock=asyncio.Lock()
+        self.media_next=0
+        self.media_backoff=0
+
+    async def __call__(self,r,u):
+        url=r.request.url
+        async with self.locks.setdefault(url,asyncio.Lock()):
+            if url in self.failed:return await r.abort()
+            if url not in self.cache:
+                if u.hostname=='upload.wikimedia.org':
+                    async with self.media_lock:
+                        await self.load(r,u,True)
+                else:await self.load(r,u,False)
+                if url not in self.cache:
+                    self.failed.add(url)
+                    return await r.abort()
+            mime,body=self.cache[url]
+            return await r.fulfill(content_type=mime,body=body)
+
+    async def load(self,r,u,media):
+        import email.utils
+        started=time.monotonic()
+        extra={}
+        if media:
+            extra['headers']={'User-Agent':'BeyondKClassLinkCheck/1.1 (+https://www.beyondkclass.com/; https://github.com/visionnomadj/beyond-k-class-search) Playwright'}
+        for attempt in range(2):
+            delay=.8
+            if media:
+                now=time.monotonic()
+                until=max(self.media_next,self.media_backoff)
+                if until>started+18:return
+                if now<until:await asyncio.sleep(until-now)
+                self.media_next=time.monotonic()+1.25
+            try:
+                res=await r.fetch(max_redirects=0,timeout=13500,**extra)
+                if res.status in (403,404,410,429,503):
+                    print('Image HTTP',u.hostname,res.status,flush=True)
+                    if res.status in (403,404,410):return
+                    h=res.headers.get('retry-after','').strip()
+                    try:delay=int(h) if h.isdigit() else email.utils.parsedate_to_datetime(h).timestamp()-time.time()
+                    except Exception:delay=8
+                    delay=max(3,delay+.25)
+                    if media:self.media_backoff=time.monotonic()+delay
+                    if time.monotonic()+delay>started+18:return
+                elif res.status==200 and res.headers.get('content-type','').startswith('image/'):
+                    data=await res.body()
+                    if data:
+                        self.cache[r.request.url]=(res.headers['content-type'],data)
+                        return
+            except Exception as error:
+                print('Image transport',u.hostname,type(error).__name__,flush=True)
+            if not attempt:
+                report['imageRetries']=report.get('imageRetries',0)+1
+                await asyncio.sleep(delay)
+
 async def cloud_checks():
     global current,old
     import html as hx
@@ -1212,7 +1273,8 @@ async def cloud_checks():
             if post.get('thumbnail'):entry['media$thumbnail']={'url':post['thumbnail']}
             items.append(entry)
         return {'feed':{'openSearch$totalResults':{'$t':str(len(data))},'openSearch$startIndex':{'$t':str(start)},'entry':items}}
-    images={}
+    transport=CoverTransport()
+    images=transport.cache
     locks={}
     async def assets(r):
         url=r.request.url
@@ -1232,27 +1294,7 @@ async def cloud_checks():
                 return await r.fulfill(content_type='text/html; charset=utf-8',body=pages[url])
         if r.request.resource_type!='image' or u.hostname not in ('blogger.googleusercontent.com','lh3.googleusercontent.com','img.youtube.com','i.ytimg.com','upload.wikimedia.org','images.unsplash.com','archive.visitbusan.net','visionnomadj.github.io','1.bp.blogspot.com','2.bp.blogspot.com','3.bp.blogspot.com','4.bp.blogspot.com'):
             return await r.abort()
-        async with locks.setdefault(url,asyncio.Lock()):
-            if url not in images:
-                for attempt in range(2):
-                    try:
-                        v=await r.fetch(max_redirects=0,timeout=13500)
-                        if v.status in (403,404,410,429):
-                            print('Image HTTP',u.hostname,v.status,flush=True)
-                            return await r.abort()
-                        if v.status==200 and v.headers.get('content-type','').startswith('image/'):
-                            imgdata=await v.body()
-                            if imgdata:
-                                images[url]=(v.headers['content-type'],imgdata)
-                                break
-                    except Exception as error:
-                        print('Image transport',u.hostname,type(error).__name__,flush=True)
-                    if not attempt:
-                        report['imageRetries']=report.get('imageRetries',0)+1
-                        await asyncio.sleep(.8)
-                if url not in images:return await r.abort()
-            mime,body=images[url]
-            return await r.fulfill(content_type=mime,body=body)
+        await transport(r,u)
     permitted={x['url']:x['id'] for x in data}
     async with async_playwright() as pw:
         browser=await pw.chromium.launch(**launch_settings())
