@@ -641,7 +641,20 @@ async def opened(pg,l,p):
     await pg.wait_for_selector('#post-body-'+p['id'],state='attached',timeout=20000)
     title=await pg.title()
     canonical=await pg.locator('link[rel=canonical]').first.get_attribute('href')
-    return pg.url.split('?')[0]==canonical==p['url'] and norm(title)==norm(p['title'])
+    # The document title can be an editorial SEO title. Check it against the
+    # independent public response. The visible article heading must still match.
+    if pg.url.split('?')[0].split('#')[0]!=p['url'] or canonical!=p['url'] or not norm(title):return False
+    heading=await pg.locator('#post-body-'+p['id']).evaluate('''body=>{
+      const article=body.closest('.post');
+      const h=article && article.querySelector(':scope > .post-title.entry-title');
+      return h && h.getClientRects().length && getComputedStyle(h).visibility==='visible' ? h.innerText : '';
+    }''')
+    if norm(heading)!=norm(p['title']):return False
+    if norm(title)==norm(p['title']):return True
+    data=DOCS.get(p['id'])
+    if not data:return False
+    source=html.fromstring(data.decode('utf8'))
+    return norm(title)==norm(source.findtext('.//title') or '')
 def phrase(pid):
     text=articles[pid]
     for length in (7,5,4):
@@ -1046,12 +1059,27 @@ async def scan_cards(pg,w,n,byurl,found,cloud=False):
     items=await cards.element_handles()
     check(len(items)==min(10,len(current)-10*(n-1)),'page-count',w,'',n)
     if not items:raise RuntimeError('missing listing')
-    await pg.evaluate("""async sel=>{
-      const links=Array.from(document.querySelectorAll('a.bkc-card-cover,a.bkc-featured-cover-frame')).filter(a=>a.offsetWidth);
-      for(const a of links)a.querySelector('img').loading='eager';
-      await Promise.race([Promise.all(links.map(a=>a.querySelector('img').decode().catch(()=>null))),new Promise(r=>setTimeout(r,9000))]);
+    # Never measure a placeholder. A single asset fetch (including its retry)
+    # may outlast a 9s decode race. Wait only for pending cards and re-read
+    # the nodes after any replacement by the theme. A timeout is still a failure.
+    await pg.evaluate("""async () => {
+      const deadline=performance.now()+32000;
+      const links=()=>Array.from(document.querySelectorAll('a.bkc-card-cover,a.bkc-featured-cover-frame')).filter(a=>a.offsetWidth);
+      let previous=[],good=0;
+      const expected=links().length;
+      while(performance.now()<deadline){
+        const now=links().map(a=>a.querySelector('img'));
+        for(const m of now)if(m && m.loading!=='eager')m.loading='eager';
+        if(now.length===expected && now.every((m,i)=>m && m===previous[i] && m.complete && m.naturalWidth && m.naturalHeight && m.currentSrc)){
+          if(++good>=2)break;
+        } else good=0;
+        previous=now;
+        await new Promise(resolve=>setTimeout(resolve,good?32:95));
+      }
       await document.fonts.ready;
-    }""",CARD)
+    }""")
+    items=await cards.element_handles()
+    check(len(items)==min(10,len(current)-10*(n-1)),'page-count',w,'',n)
     rows=[]
     await pg.mouse.move(1,1)
     for i,a in enumerate(items):
@@ -1063,11 +1091,11 @@ async def scan_cards(pg,w,n,byurl,found,cloud=False):
         try:
             await a.evaluate("""a=>a.scrollIntoView({block:'center',behavior:'instant'})""")
             before=await a.evaluate(FAST_JS,True)
-            if not min(before['sz']):
-                await a.evaluate("""async a=>{
-                  for(let i=0;i<30;i++){const m=a.querySelector('img'); if(m.complete&&m.naturalWidth)return; await new Promise(r=>setTimeout(r,120))}
-                }""")
-                before=await a.evaluate(FAST_JS,True)
+            if not min(before['sz']) or not before['src']:
+                problem('frame',w,pid,'image did not load')
+                # Incomplete images have no valid visual fingerprint. Keep the
+                # frame and coverage failure instead of inventing a design change.
+                continue
             await pg.mouse.move(before['x'],before['y'])
             # Check real transition timing per page and all suspect cards.
             if i==0:await pg.wait_for_timeout(285)
@@ -1208,14 +1236,17 @@ async def cloud_checks():
             if url not in images:
                 for attempt in range(2):
                     try:
-                        v=await r.fetch(max_redirects=0,timeout=9000)
-                        if v.status in (403,404,410,429):return await r.abort()
+                        v=await r.fetch(max_redirects=0,timeout=13500)
+                        if v.status in (403,404,410,429):
+                            print('Image HTTP',u.hostname,v.status,flush=True)
+                            return await r.abort()
                         if v.status==200 and v.headers.get('content-type','').startswith('image/'):
                             imgdata=await v.body()
                             if imgdata:
                                 images[url]=(v.headers['content-type'],imgdata)
                                 break
-                    except Exception:pass
+                    except Exception as error:
+                        print('Image transport',u.hostname,type(error).__name__,flush=True)
                     if not attempt:
                         report['imageRetries']=report.get('imageRetries',0)+1
                         await asyncio.sleep(.8)
