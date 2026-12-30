@@ -1057,16 +1057,14 @@ FAST_JS=r"""async (a,settle)=>{
 async def scan_cards(pg,w,n,byurl,found,cloud=False):
     cards=await listing(pg,n)
     items=await cards.element_handles()
-    check(len(items)==min(10,len(current)-10*(n-1)),'page-count',w,'',n)
-    if not items:raise RuntimeError('missing listing')
+    expected=min(10,len(current)-10*(n-1))
     # Never measure a placeholder. A single asset fetch (including its retry)
     # may outlast a 9s decode race. Wait only for pending cards and re-read
     # the nodes after any replacement by the theme. A timeout is still a failure.
-    await pg.evaluate("""async () => {
+    await pg.evaluate("""async expected => {
       const deadline=performance.now()+32000;
       const links=()=>Array.from(document.querySelectorAll('a.bkc-card-cover,a.bkc-featured-cover-frame')).filter(a=>a.offsetWidth);
       let previous=[],good=0;
-      const expected=links().length;
       while(performance.now()<deadline){
         const now=links().map(a=>a.querySelector('img'));
         for(const m of now)if(m && m.loading!=='eager')m.loading='eager';
@@ -1077,9 +1075,10 @@ async def scan_cards(pg,w,n,byurl,found,cloud=False):
         await new Promise(resolve=>setTimeout(resolve,good?32:95));
       }
       await document.fonts.ready;
-    }""")
+    }""",expected)
     items=await cards.element_handles()
-    check(len(items)==min(10,len(current)-10*(n-1)),'page-count',w,'',n)
+    check(len(items)==expected,'page-count',w,'',n)
+    if not items:raise RuntimeError('missing listing')
     rows=[]
     await pg.mouse.move(1,1)
     for i,a in enumerate(items):
@@ -1157,7 +1156,7 @@ async def scan_cards(pg,w,n,byurl,found,cloud=False):
             delta=(int(prior_img[-1],16)^int(sample[-1],16)).bit_count()
             if prior_img[0]!=sample[0]:
                 report.setdefault('imageUrlChanges',[]).append([w,pid,delta])
-            if not same_asset(b['src'],prior_img,sample) and (prior_img[1:-1]!=sample[1:-1] or delta>(1 if prior_img[0]!=sample[0] else 8)):problem('visual-change',w,pid,'home')
+            if not same_asset(b['src'],prior_img,sample) and not same_lesson(pid,prior_img,sample) and (prior_img[1:-1]!=sample[1:-1] or delta>(1 if prior_img[0]!=sample[0] else 8)):problem('visual-change',w,pid,'home')
         if os.getenv('BKC_PROOFS') and pid in ('8458896903707349061','5864651319989772759',list(current)[-1]):
             im.save(Path(os.environ['BKC_PROOFS'])/(pid+'-'+str(w)+'.jpg'),quality=89)
     check(await pg.evaluate('document.documentElement.scrollWidth<=innerWidth+1'),'overflow',w,'',n)
@@ -1232,19 +1231,126 @@ class CoverTransport:
                 report['imageRetries']=report.get('imageRetries',0)+1
                 await asyncio.sleep(delay)
 
+# These proxy IDs and their matching original asset URLs were checked against
+# the public post, previous known-good cloud run and live desktop run.
+# Never infer a picture from an article title or reuse it on a new revision.
+LESSON_SOURCES={
+    '3158610672161045962':(20,'9fceda6a3e70daef8e76','2c154a71151504881892'),
+    '61537795913944440':(18,'ec2daf1730c5a23aaae4','7bee22e9e4766e0b30ab'),
+    '9073213889929571395':(17,'4f0e57866d650daf879b','f59e642b297165f36161'),
+    '1767663580899905436':(16,'df20104ab10d5e63848b','1434f1860af78ffb73bb'),
+    '8848477494550305448':(15,'8a8d8f17538b1a20f191','ab6166539999af82f272'),
+    '6807561749768156516':(14,'ec2b07de0bc6e3774a6f','fef4d28367d9f95b464b'),
+    '1465791512432407306':(13,'288f2f3e2a94210e52df','944b4bfcf7c3814ab6c3'),
+    '2057255155612118684':(12,'822ea968f12f0cb58591','6a31e45be65a2a6c2379'),
+    '4865103331151908952':(11,'62114f0f6a4d4cc240b8','3e318c77fccb47261981'),
+    '3791158679202400961':(9,'3246c205d4308e1e3312','790b10cbd2eb6d4e8ef6'),
+    '1540955040915733399':(8,'d6a81f03a159879b2af4','173f623bacdd1f458d1c'),
+    '8547765061295277426':(7,'672dca611ce3f69912d9','adabe8972d87782e6d2b'),
+    '1130180051824557880':(6,'c24351fcafcda2d35579','577a89f9d9cca59b8a65'),
+    '3374698756850738004':(5,'8da495a108662b98979c','b9a3893f86cf4a6bdbdf'),
+    '5771475738272917136':(4,'f3c988ba1ad24f7c61ec','2ee8cd4a32610cbeaad2'),
+    '1566446022575053286':(3,'0c6e4ae98a50c3d401ce','336298bcc1bb2d46c9e2'),
+    '3063074937930627906':(2,'47133980a9eb6a85a7e3','0d59f0122790c9097360'),
+    '3575004845497226398':(1,'cf7c712bb998a6496277','957d5c8a475bc8c77276'),
+}
+
+def lesson_url(number):
+    return f'https://visionnomadj.github.io/beyond-k-class-audio/lesson-{number:03d}-visual.png'
+
+def same_lesson(pid,a,b):
+    if pid not in LESSON_SOURCES or a[1:4]!=b[1:4]:return False
+    number,proxy,_=LESSON_SOURCES[pid]
+    original=signature(lesson_url(number))
+    shapes={proxy:[960,540],original:[1200,675]}
+    if a[0]==b[0] or set(shapes)!={a[0],b[0]}:return False
+    if any(row[4:6]!=shapes[row[0]] or not int(row[6],16) for row in (a,b)):return False
+    # Preserve the existing eight-bit same-image tolerance on verified pairs.
+    return (int(a[6],16)^int(b[6],16)).bit_count()<=8
+
+def lesson_fallbacks(data,prior_report):
+    # Old proxy references can expire together. The reader's fallback parser
+    # needs the actual first image, even when a thumbnail was in the summary.
+    pages={}
+    pending={}
+    provided={}
+    report['lessonSources']=provided
+    def remember(p,src,via):
+        pid=p['id']
+        if src!=lesson_url(LESSON_SOURCES[pid][0]):return
+        pages[p['url']]=f'<div id="post-body-{pid}"><img src="{src}"></div>'
+        provided[pid]={'stamp':posts[pid]['stamp'],'source':src,'via':via}
+    for index,p in enumerate(reversed(data)):
+        pid=p['id']
+        if pid not in LESSON_SOURCES:continue
+        number,_,stamp=LESSON_SOURCES[pid]
+        prev=prior_report.get('lessonSources',{}).get(pid,{})
+        if stamp==posts[pid]['stamp'] or (prev.get('stamp')==posts[pid]['stamp'] and prev.get('source')==lesson_url(number)):
+            remember(p,lesson_url(number),'revision')
+        else:
+            pending.setdefault(index//10*10+1,{})[pid]=p
+    for start,wanted in pending.items():
+        try:
+            page=json.loads(get(f'{BLOG}/feeds/posts/default?alt=json&max-results=10&start-index={start}'))['feed']
+            for row in page.get('entry',[]):
+                pid=row['id']['$t'].split('.post-')[-1]
+                p=wanted.get(pid)
+                if not p or row['updated']['$t']!=p['updated']:continue
+                if not any(x.get('rel')=='alternate' and x.get('href')==p['url'] for x in row['link']):continue
+                doc=html.fragment_fromstring(row.get('content',{}).get('$t',''),create_parent='article')
+                first=doc.xpath('.//img[@src]|.//iframe[@src]')
+                if first and first[0].tag=='img':remember(p,first[0].get('src'),'public-feed')
+        except Exception as e:
+            print('Lesson source feed',start,type(e).__name__,flush=True)
+            # A missing feed entry still requires the actual article below.
+            break
+    report['checks']['lessonFallbacks']=len(pages)
+    return pages
+
+
+def public_reader_check(data,search):
+    lesson_numbers=[]
+    checked=0
+    for entry in data:
+        pid=entry['id']
+        title=entry['title']
+        course=re.match(r'^Lesson (\d+) ',title)
+        if course:
+            lesson_numbers.append(int(course[1]))
+            if not {'Beginner Korean 20','Korean Lessons'}.issubset(entry['labels']):
+                problem('lesson-label',0,pid,'missing course label')
+        text=search.get(pid,{}).get('body','')
+        if not text:continue
+        checked+=1
+        if re.search(r'(?:🌿\s*)?(?:Natural nuance|Natural feeling|Natural note|Listening focus)\s*[:·]',text,re.I):
+            problem('article-heading',0,pid,'repeated generic heading')
+        if re.search(r'(?i)\b(?:an? illustration created for Beyond K Class|image prompt|generated illustration|placeholder image|note to editor)\b',text):
+            problem('article-caption',0,pid,'production note')
+        if re.search(r'(?i)\bpronunciation in recording order\b|🔊\s*(?:Reading aid|Learner reading)\s*[:·]',text):
+            problem('article-romanization',0,pid,'separate reading row')
+        for question in re.findall(r'\bQ\d+\.\s*(.{1,700}?)\s*(?:\d\d )?Show answer\b',text):
+            stem=re.sub(r'\([^()]*\)','',question)
+            def money(s):
+                return {(a or b).replace(',','') for a,b in re.findall(r'(?:₩\s*(\d[\d,]*)|(\d[\d,]*)\s*(?:won|KRW)\b)',s,re.I)}
+            if re.search(r'\bwhich (?:expression|number|word|phrase|one|price)\b',stem,re.I) and money(stem)&money(' '.join(re.findall(r'\(([^()]*)\)',question))):
+                problem('article-quiz',0,pid,'choice gloss reveals the requested price')
+    if sorted(lesson_numbers)!=list(range(1,21)):problem('lesson-label',0,'','incomplete lesson series')
+    if checked!=len(data):problem('incomplete',0,'','editorial coverage')
+    report['checks'].update(lessonLabels=len(lesson_numbers),editorialText=checked)
+
 async def cloud_checks():
     global current,old
     import html as hx
     report.update(scope='catalog-and-covers',visual=3,liveStatus='requires independent desktop check',template=signature(listing_source()))
     try:old=json.loads(get('https://raw.githubusercontent.com/visionnomadj/beyond-k-class-search/site-reports/result.json'))
     except Exception:pass
-    pages={}
     data=feed()
     if not data:raise ValueError('empty feed')
     current={p['id']:p for p in data}
     report['count']=len(data)
     for pid,p in current.items():
         posts[pid]=dict(path=urlsplit(p['url']).path,stamp=signature(json.dumps(p,sort_keys=True)),covers={})
+    pages=lesson_fallbacks(data,old)
     for pid in set(old.get('posts',{}))-set(current):problem('removed',0,pid)
     site=sitemap(BLOG+'/sitemap.xml')
     check(site=={p['url'] for p in data},'sitemap')
@@ -1261,6 +1367,7 @@ async def cloud_checks():
         x=search.get(pid,{})
         check(all(x.get(k)==p[k] for k in ('id','date','url','updated','title','labels','thumbnail')) and bool((x.get('body') or '').strip()),'index-body',0,pid)
         posts[pid]['text']=signature(x.get('body',''))
+    public_reader_check(data,search)
     latest=data[-1]
     # Rendering only. The featured slot follows the latest entry; no article
     # document, count or thumbnail may be supplied by the template.
@@ -1284,13 +1391,22 @@ async def cloud_checks():
         if u.netloc==urlsplit(BLOG).netloc and u.path=='/feeds/posts/summary':
             return await r.fulfill(json=feed_page(int(parse_qs(u.query)['start-index'][0])))
         if url.startswith(PAGES+'manifest.json'):return await r.fulfill(json=manifest)
-        if u.netloc==urlsplit(BLOG).netloc and url in permitted and not current[permitted[url]].get('thumbnail'):
-            # Only new feed entries without a cover can require one public lookup.
+        if u.netloc==urlsplit(BLOG).netloc and url in permitted:
+            # The actual fallback also runs when stale thumbnail candidates fail.
             async with locks.setdefault(url,asyncio.Lock()):
                 if url not in pages:
-                    rr=await r.fetch(max_redirects=0,timeout=10000)
-                    if rr.status!=200:return await r.abort()
-                    pages[url]=await rr.body()
+                    pages[url]=None
+                    try:
+                        rr=await r.fetch(max_redirects=0,timeout=5600)
+                        report.setdefault('sourceHTTP',{})[permitted[url]]=rr.status
+                        if rr.status==200:
+                            raw=await rr.body()
+                            doc=html.fromstring(raw.decode())
+                            if doc.xpath('//link[@rel="canonical"]/@href')==[url] and doc.get_element_by_id('post-body-'+permitted[url],None) is not None:
+                                pages[url]=raw
+                    except Exception as e:
+                        report.setdefault('sourceHTTP',{})[permitted[url]]=type(e).__name__
+                if not pages[url]:return await r.abort()
                 return await r.fulfill(content_type='text/html; charset=utf-8',body=pages[url])
         if r.request.resource_type!='image' or u.hostname not in ('blogger.googleusercontent.com','lh3.googleusercontent.com','img.youtube.com','i.ytimg.com','upload.wikimedia.org','images.unsplash.com','archive.visitbusan.net','visionnomadj.github.io','1.bp.blogspot.com','2.bp.blogspot.com','3.bp.blogspot.com','4.bp.blogspot.com'):
             return await r.abort()
